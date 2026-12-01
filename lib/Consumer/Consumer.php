@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Rudder\Consumer;
 
+use Rudder\DeliveryOutcome;
+
 abstract class Consumer
 {
     protected string $type = 'Consumer';
@@ -13,6 +15,7 @@ abstract class Consumer
      */
     protected array $options;
     protected string $secret;
+    protected ?DeliveryOutcome $lastDeliveryOutcome = null;
 
     /**
      * Store our secret and options as part of this consumer
@@ -81,6 +84,14 @@ abstract class Consumer
     public function getConsumer(): string
     {
         return $this->type;
+    }
+
+    /**
+     * Return the outcome of the most recent delivery attempt or flush cycle.
+     */
+    public function getLastDeliveryOutcome(): ?DeliveryOutcome
+    {
+        return $this->lastDeliveryOutcome;
     }
 
     /**

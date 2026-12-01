@@ -201,6 +201,18 @@ class Rudder
     }
 
     /**
+     * Return the outcome of the most recent delivery attempt or flush cycle.
+     *
+     * @throws RudderException
+     */
+    public static function getLastDeliveryOutcome(): ?DeliveryOutcome
+    {
+        self::checkClient();
+
+        return self::$client->getLastDeliveryOutcome();
+    }
+
+    /**
      *
      * Rudder
      * checks the dataplane url format only is ssl key is present

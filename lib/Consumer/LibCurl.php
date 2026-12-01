@@ -4,132 +4,129 @@ declare(strict_types=1);
 
 namespace Rudder\Consumer;
 
+use Rudder\Retry\TransportResult;
+
 class LibCurl extends QueueConsumer
 {
     protected string $type = 'LibCurl';
 
     /**
-     * Make a sync request to our API. If debug is
-     * enabled, we wait for the response
-     * and retry transient responses with exponential backoff.
+     * Make a sync request to our API and retry transient failures under the shared retry policy.
      * @param array $messages array of all the messages to send
      * @return bool whether the request succeeded
      */
     public function flushBatch(array $messages): bool
     {
-        $body = $this->payload($messages);
-        $payload = json_encode($body);
-        $isSingleEventBatch = count($messages) === 1;
-        $secret = $this->secret;
+        return $this->deliverBatch($messages);
+    }
 
-        if ($this->compress_request) {
-            $payload = gzencode($payload);
+    /**
+     * @param array<int,mixed> $messages
+     * @param array<string,string> $retryHeaders
+     */
+    protected function sendHttpRequest(
+        array $messages,
+        string $wirePayload,
+        array $retryHeaders,
+        int $timeoutMs,
+        bool $forceFreshConnection = false
+    ): TransportResult {
+        $url = $this->protocol . $this->host . '/v1/batch';
+        $ch = curl_init();
+        $responseHeaders = [];
+        $statusCode = 0;
+        $statusReason = '';
+        $headersComplete = false;
+
+        $effectiveTimeoutMs = $this->curl_timeout > 0
+            ? min($this->curl_timeout * 1000, $timeoutMs)
+            : $timeoutMs;
+        $effectiveConnectTimeoutMs = $this->curl_connecttimeout > 0
+            ? min($this->curl_connecttimeout * 1000, $effectiveTimeoutMs)
+            : $effectiveTimeoutMs;
+
+        curl_setopt($ch, CURLOPT_USERPWD, $this->secret . ':');
+        curl_setopt($ch, CURLOPT_POSTFIELDS, $wirePayload);
+        curl_setopt($ch, CURLOPT_NOSIGNAL, true);
+        curl_setopt($ch, CURLOPT_TIMEOUT_MS, max(1, $effectiveTimeoutMs));
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT_MS, max(1, $effectiveConnectTimeoutMs));
+        curl_setopt($ch, CURLOPT_HTTPHEADER, $this->buildRequestHeaders($messages, $retryHeaders));
+        curl_setopt($ch, CURLOPT_URL, $url);
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+
+        if ($forceFreshConnection) {
+            curl_setopt($ch, CURLOPT_FRESH_CONNECT, true);
+            curl_setopt($ch, CURLOPT_FORBID_REUSE, true);
         }
 
-        $path = '/v1/batch';
-        $url = $this->protocol . $this->host . $path;
+        curl_setopt(
+            $ch,
+            CURLOPT_HEADERFUNCTION,
+            static function (...$curlHeaderArgs) use (
+                &$responseHeaders,
+                &$statusCode,
+                &$statusReason,
+                &$headersComplete
+            ): int {
+                $headerLine = (string)$curlHeaderArgs[1];
+                $headerLength = strlen($headerLine);
+                $trimmed = rtrim($headerLine, "\r\n");
 
-        $retries = 0;
-
-        while (true) {
-            // open connection
-            $ch = curl_init();
-            $responseHeaders = [];
-
-            // set the url, number of POST vars, POST data
-            curl_setopt($ch, CURLOPT_USERPWD, $secret . ':');
-            curl_setopt($ch, CURLOPT_POSTFIELDS, $payload);
-            curl_setopt($ch, CURLOPT_TIMEOUT, $this->curl_timeout);
-            curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, $this->curl_connecttimeout);
-
-            // set variables for headers
-            $header = [];
-            $header[] = 'Content-Type: application/json';
-
-            if ($this->compress_request) {
-                $header[] = 'Content-Encoding: gzip';
-            }
-
-            // Send user agent in the form of {library_name}/{library_version} as per RFC 7231.
-            $library = $messages[0]['context']['library'];
-            $libName = $library['name'];
-            $libVersion = $library['version'];
-            $header[] = "User-Agent: $libName/$libVersion";
-
-            // Add AnonymousId request header as required from server in order to retain event ordering
-            if ($isSingleEventBatch) {
-                $anonymousIdRequestHeader = '';
-                if (!empty($messages[0]['userId'])) {
-                    $anonymousIdRequestHeader = $messages[0]['userId'];
-                } elseif (!empty($messages[0]['anonymousId'])) {
-                    $anonymousIdRequestHeader = $messages[0]['anonymousId'];
-                }
-
-                if (!empty($anonymousIdRequestHeader)) {
-                    $encodedAnonymousId = base64_encode((string) $anonymousIdRequestHeader);
-                    $header[] = "AnonymousId: $encodedAnonymousId";
-                }
-            }
-
-            curl_setopt($ch, CURLOPT_HTTPHEADER, $header);
-            curl_setopt($ch, CURLOPT_URL, $url);
-            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-            curl_setopt(
-                $ch,
-                CURLOPT_HEADERFUNCTION,
-                static function (...$curlHeaderArgs) use (&$responseHeaders): int {
-                    $headerLine = (string)$curlHeaderArgs[1];
-                    $headerLength = strlen($headerLine);
-                    $headerParts = explode(':', $headerLine, 2);
-                    if (count($headerParts) === 2) {
-                        $responseHeaders[strtolower(trim($headerParts[0]))] = trim($headerParts[1]);
+                if ($trimmed === '') {
+                    if ($statusCode >= 200) {
+                        $headersComplete = true;
                     }
 
                     return $headerLength;
                 }
-            );
 
-            // retry failed requests just once to diminish impact on performance
-            $responseContent = curl_exec($ch);
+                if (preg_match('#^HTTP/\d+(?:\.\d+)?\s+(\d{3})(?:\s+(.*))?$#i', $trimmed, $matches) === 1) {
+                    $statusCode = (int)$matches[1];
+                    $statusReason = isset($matches[2]) ? trim($matches[2]) : '';
+                    $responseHeaders = [];
+                    $headersComplete = false;
 
-            $err = curl_error($ch);
-            if ($err) {
-                $errorCode = curl_errno($ch);
-
-                $this->handleError($errorCode, $err);
-
-                if ($retries < $this->maxRetries) {
-                    $retries++;
-                    usleep($this->retryDelayInMicroseconds($retries));
-                    continue;
+                    return $headerLength;
                 }
 
-                return false;
+                $headerParts = explode(':', $trimmed, 2);
+                if (count($headerParts) === 2) {
+                    $responseHeaders[strtolower(trim($headerParts[0]))] = trim($headerParts[1]);
+                }
+
+                return $headerLength;
+            }
+        );
+
+        $responseContent = curl_exec($ch);
+        $err = curl_error($ch);
+        $errorCode = curl_errno($ch);
+
+        if ($headersComplete && $statusCode >= 200) {
+            if ($err !== '' && $this->debug()) {
+                error_log(
+                    sprintf('[Analytics][%s] Body read failed after HTTP %d: %s', $this->type, $statusCode, $err)
+                );
             }
 
-            $responseCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $body = is_string($responseContent) ? $responseContent : '';
 
-//            Uncomment for local debugging
-//            var_dump('===============================================');
-//            var_dump("Request body:\n");
-//            var_dump(json_encode($body));
-//            var_dump("\nRequest headers: " . json_encode($header));
-//            var_dump("\nResponse code: " . json_encode($responseCode));
-//            var_dump('===============================================');
-
-            if ($this->isSuccessStatusCode($responseCode)) {
-                return true;
-            }
-
-            if ($this->canRetryStatusCode($responseCode, $retries)) {
-                $retries++;
-                usleep($this->retryDelayInMicroseconds($retries, $responseHeaders));
-                continue;
-            }
-
-            // log error
-            $this->handleError($responseCode, (string)$responseContent);
-            return false;
+            return TransportResult::httpResponse($statusCode, $responseHeaders, $body, $statusReason);
         }
+
+        $resolvedStatus = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        if ($err === '' && $resolvedStatus > 0) {
+            $body = is_string($responseContent) ? $responseContent : '';
+
+            return TransportResult::httpResponse($resolvedStatus, $responseHeaders, $body, $statusReason);
+        }
+
+        $this->handleError($errorCode, $err !== '' ? $err : 'cURL transport failure');
+
+        return TransportResult::transportFailure(
+            $errorCode,
+            $err !== '' ? $err : 'cURL transport failure',
+            $errorCode === CURLE_OPERATION_TIMEDOUT
+        );
     }
 }

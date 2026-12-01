@@ -4,6 +4,10 @@ declare(strict_types=1);
 
 namespace Rudder\Consumer;
 
+/**
+ * @deprecated Deprecated in 3.0.0 because background curl execution cannot satisfy the full
+ * RudderStack HTTP retry specification. Use the "lib_curl" consumer instead.
+ */
 class ForkCurl extends QueueConsumer
 {
     protected string $type = 'ForkCurl';
@@ -28,8 +32,9 @@ class ForkCurl extends QueueConsumer
         $url = $this->protocol . $this->host . $path;
 
         $retryMaxTime = $this->retryMaxTimeSeconds();
+        $maxRetries = $this->retryConfig->maxRetries;
         $cmd = 'curl --fail'
-            . " --retry $this->maxRetries"
+            . " --retry $maxRetries"
             . ' --retry-delay 0'
             . " --retry-max-time $retryMaxTime"
             . " -u $secret: -X POST -H 'Content-Type: application/json'";
@@ -90,14 +95,6 @@ class ForkCurl extends QueueConsumer
         }
 
         exec($cmd, $output, $exit);
-
-//            Uncomment for local debugging
-//            var_dump('===============================================');
-//            var_dump("Request body:\n");
-//            var_dump(json_encode($body));
-//            var_dump("\nRequest command: " . json_encode($cmd));
-//            var_dump("\nExit code: " . $exit);
-//            var_dump('===============================================');
 
         if ($exit !== 0) {
             $output = implode(PHP_EOL, $output);

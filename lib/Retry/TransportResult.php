@@ -1,0 +1,62 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Rudder\Retry;
+
+/**
+ * Low-level HTTP transport attempt outcome returned by consumer transport adapters.
+ */
+final class TransportResult
+{
+    /**
+     * @param array<string,string> $headers
+     */
+    public function __construct(
+        public readonly bool $headersComplete,
+        public readonly int $statusCode,
+        public readonly array $headers,
+        public readonly string $body,
+        public readonly string $statusReason,
+        public readonly int $errorCode,
+        public readonly string $errorMessage,
+        public readonly bool $isTimeout
+    ) {
+    }
+
+    /**
+     * @param array<string,string> $headers
+     */
+    public static function httpResponse(
+        int $statusCode,
+        array $headers,
+        string $body,
+        string $statusReason = '',
+        string $errorMessage = ''
+    ): self {
+        return new self(
+            true,
+            $statusCode,
+            $headers,
+            $body,
+            $statusReason,
+            $statusCode,
+            $errorMessage !== '' ? $errorMessage : ($body !== '' ? $body : $statusReason),
+            false
+        );
+    }
+
+    public static function transportFailure(int $errorCode, string $errorMessage, bool $isTimeout): self
+    {
+        return new self(
+            false,
+            0,
+            [],
+            '',
+            '',
+            $errorCode,
+            $errorMessage,
+            $isTimeout
+        );
+    }
+}
