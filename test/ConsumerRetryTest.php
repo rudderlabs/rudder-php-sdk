@@ -5,19 +5,50 @@ declare(strict_types=1);
 namespace Rudder\Test;
 
 use PHPUnit\Framework\TestCase;
+use Rudder\Consumer\QueueConsumer;
+use Rudder\DeliveryOutcomeKind;
+use Rudder\Retry\DeliveryDecision;
+use Rudder\Retry\RetryConfig;
+use Rudder\Retry\RetryPolicy;
+use Rudder\Retry\TransportResult;
 
 class ConsumerRetryTest extends TestCase
 {
+    protected function setUp(): void
+    {
+        QueueConsumer::resetCooldowns();
+    }
+
+    protected function tearDown(): void
+    {
+        QueueConsumer::resetCooldowns();
+    }
+
     public function testRetryableStatusCodes(): void
     {
         $consumer = new RetryTestConsumer('secret');
 
         self::assertTrue($consumer->retryableStatusCode(0));
+        self::assertTrue($consumer->retryableStatusCode(408));
+        self::assertTrue($consumer->retryableStatusCode(418));
+        self::assertTrue($consumer->retryableStatusCode(421));
+        self::assertTrue($consumer->retryableStatusCode(425));
         self::assertTrue($consumer->retryableStatusCode(429));
         self::assertTrue($consumer->retryableStatusCode(500));
+        self::assertTrue($consumer->retryableStatusCode(502));
+        self::assertTrue($consumer->retryableStatusCode(503));
+        self::assertTrue($consumer->retryableStatusCode(504));
         self::assertTrue($consumer->retryableStatusCode(599));
+
+        self::assertFalse($consumer->retryableStatusCode(200));
+        self::assertFalse($consumer->retryableStatusCode(301));
         self::assertFalse($consumer->retryableStatusCode(400));
+        self::assertFalse($consumer->retryableStatusCode(401));
+        self::assertFalse($consumer->retryableStatusCode(403));
         self::assertFalse($consumer->retryableStatusCode(404));
+        self::assertFalse($consumer->retryableStatusCode(413));
+        self::assertFalse($consumer->retryableStatusCode(415));
+        self::assertFalse($consumer->retryableStatusCode(422));
     }
 
     public function testRetryAfterIsFloorOnBackoff(): void
@@ -29,7 +60,7 @@ class ConsumerRetryTest extends TestCase
 
         self::assertSame(
             2_000_000,
-            $consumer->retryDelay(1, ['Retry-After' => '2'])
+            $consumer->retryDelay(1, ['Retry-After' => '2'], 'server-429')
         );
     }
 
@@ -82,30 +113,238 @@ class ConsumerRetryTest extends TestCase
         $consumer = new RetryTestConsumer('secret');
 
         self::assertFalse($consumer->canRetryStatus(400, 0));
+        self::assertFalse($consumer->canRetryStatus(401, 0));
+        self::assertFalse($consumer->canRetryStatus(403, 0));
+        self::assertFalse($consumer->canRetryStatus(404, 0));
+        self::assertFalse($consumer->canRetryStatus(413, 0));
+        self::assertFalse($consumer->canRetryStatus(415, 0));
+        self::assertFalse($consumer->canRetryStatus(422, 0));
     }
 
-    public function testRetryAfterHttpDateIsHonored(): void
-    {
-        $consumer = new RetryTestConsumer('secret', [
-            'retry_base_delay' => 0,
-            'retry_jitter_ratio' => 0,
-        ]);
-        $retryAt = gmdate('D, d M Y H:i:s \G\M\T', time() + 2);
-
-        self::assertGreaterThanOrEqual(
-            1_000_000,
-            $consumer->retryDelay(1, ['Retry-After' => $retryAt])
-        );
-    }
-
-    public function testRetryAfterCanBeDisabled(): void
+    public function testRetryAfterHttpDateFallsBackToNormalBackoff(): void
     {
         $consumer = new RetryTestConsumer('secret', [
             'retry_base_delay' => 100,
             'retry_jitter_ratio' => 0,
-            'respect_retry_after' => false,
+        ]);
+        $retryAt = gmdate('D, d M Y H:i:s \G\M\T', time() + 60);
+
+        self::assertSame(
+            100_000,
+            $consumer->retryDelay(1, ['Retry-After' => $retryAt])
+        );
+    }
+
+    public function testRemovedRespectRetryAfterOptionCannotDisableRetryAfter(): void
+    {
+        [$consumer, $log] = $this->captureErrorLog(
+            static fn (): RetryTestConsumer => new RetryTestConsumer('secret', [
+                'retry_base_delay' => 100,
+                'retry_jitter_ratio' => 0,
+                'respect_retry_after' => false,
+                'maximum_backoff_duration' => 50,
+            ])
+        );
+
+        self::assertSame(2_000_000, $consumer->retryDelay(1, ['Retry-After' => '2'], 'server-429'));
+        self::assertSame(100_000, $consumer->retryDelay(1));
+        self::assertStringContainsString('respect_retry_after was removed in v3', $log);
+        self::assertStringContainsString('maximum_backoff_duration was removed in v3', $log);
+    }
+
+    public function testPositiveJitterOnlyAddsAboveFloor(): void
+    {
+        $consumer = new RetryTestConsumer('secret', [
+            'retry_base_delay' => 100,
+            'retry_jitter_ratio' => 0.25,
+        ]);
+        $consumer->setFixedJitterUnit(1.0);
+
+        self::assertSame(2_500_000, $consumer->retryDelay(1, ['Retry-After' => '2'], 'server-429'));
+
+        $consumer->setFixedJitterUnit(0.0);
+        self::assertSame(2_000_000, $consumer->retryDelay(1, ['Retry-After' => '2'], 'server-429'));
+    }
+
+    public function testRetryConfigClampsOutOfRangeValues(): void
+    {
+        $low = RetryConfig::fromOptions([
+            'max_retries' => -5,
+            'max_elapsed_retry_time' => 10,
+            'retry_base_delay' => 0,
+            'max_retry_delay' => 5,
+            'retry_jitter_ratio' => -0.5,
+            'max_blocking_retry_delay' => 10,
+            'rate_limit_fallback_delay' => -1,
         ]);
 
-        self::assertSame(100_000, $consumer->retryDelay(1, ['Retry-After' => '2']));
+        self::assertSame(0, $low->maxRetries);
+        self::assertSame(100, $low->maxElapsedRetryTime);
+        self::assertSame(10, $low->retryBaseDelay);
+        self::assertSame(10, $low->maxRetryDelay);
+        self::assertSame(0.0, $low->retryJitterRatio);
+        self::assertSame(100, $low->maxBlockingRetryDelay);
+        self::assertSame(0, $low->rateLimitFallbackDelay);
+
+        $high = RetryConfig::fromOptions([
+            'max_retries' => 999,
+            'max_elapsed_retry_time' => 999999,
+            'retry_base_delay' => 999999,
+            'max_retry_delay' => 999999,
+            'retry_jitter_ratio' => 2.5,
+            'max_blocking_retry_delay' => 999999,
+            'rate_limit_fallback_delay' => 999999,
+        ]);
+
+        self::assertSame(10, $high->maxRetries);
+        self::assertSame(300000, $high->maxElapsedRetryTime);
+        self::assertSame(30000, $high->retryBaseDelay);
+        self::assertSame(300000, $high->maxRetryDelay);
+        self::assertSame(1.0, $high->retryJitterRatio);
+        self::assertSame(300000, $high->maxBlockingRetryDelay);
+        self::assertSame(300000, $high->rateLimitFallbackDelay);
+
+        $nonFinite = RetryConfig::fromOptions([
+            'max_retries' => true,
+            'max_elapsed_retry_time' => INF,
+            'retry_base_delay' => 'invalid',
+            'max_retry_delay' => NAN,
+            'retry_jitter_ratio' => NAN,
+        ]);
+
+        self::assertSame(RetryConfig::DEFAULT_MAX_RETRIES, $nonFinite->maxRetries);
+        self::assertSame(RetryConfig::DEFAULT_MAX_ELAPSED_RETRY_TIME_MS, $nonFinite->maxElapsedRetryTime);
+        self::assertSame(RetryConfig::DEFAULT_BASE_DELAY_MS, $nonFinite->retryBaseDelay);
+        self::assertSame(RetryConfig::DEFAULT_MAX_RETRY_DELAY_MS, $nonFinite->maxRetryDelay);
+        self::assertSame(0.0, $nonFinite->retryJitterRatio);
+    }
+
+    public function testRetryAfterParserAndRetryHeaders(): void
+    {
+        self::assertSame(0, RetryPolicy::parseRetryAfterMs(['Retry-After' => '0']));
+        self::assertSame(120000, RetryPolicy::parseRetryAfterMs(['retry-after' => ' 120 ']));
+        self::assertNull(RetryPolicy::parseRetryAfterMs([]));
+        self::assertNull(RetryPolicy::parseRetryAfterMs(['Retry-After' => '-5']));
+        self::assertNull(RetryPolicy::parseRetryAfterMs(['Retry-After' => '1.5']));
+        self::assertNull(RetryPolicy::parseRetryAfterMs(['Retry-After' => 'later']));
+        self::assertNull(RetryPolicy::parseRetryAfterMs(['Retry-After' => 'Mon, 08 Jun 2026 10:02:00 GMT']));
+
+        self::assertSame([], RetryPolicy::buildRetryHeaders(0, 0, 0, 'server-429'));
+        self::assertSame(
+            [
+                'Rsa-Retry-Attempt' => '2',
+                'Rsa-Since-Last-Attempt' => '500',
+                'Rsa-Since-First-Attempt' => '1500',
+                'Rsa-Retry-Reason' => 'server-503',
+            ],
+            RetryPolicy::buildRetryHeaders(2, 500, 1500, 'server-503')
+        );
+
+        $unknownTransport = RetryPolicy::classifyTransportFailure(false, false);
+        self::assertSame(DeliveryDecision::CLASSIFICATION_RETRYABLE, $unknownTransport->classification);
+        self::assertSame('client-unknown', $unknownTransport->reason);
+    }
+
+    public function testRetryableLaterAndShortCooldownWaitPaths(): void
+    {
+        $consumer = new RetryTestConsumer('retryable-later-key', [
+            'data_plane_url' => 'http://retryable-later.local',
+            'ssl' => false,
+            'flush_at' => 1,
+            'max_blocking_retry_delay' => 1000,
+            'max_elapsed_retry_time' => 30000,
+            'retry_jitter_ratio' => 0,
+        ]);
+        $consumer->enqueueTransportStep(
+            TransportResult::httpResponse(503, ['Retry-After' => '10'], 'Unavailable', 'Service Unavailable')
+        );
+        $consumer->enqueueTransportStep(TransportResult::httpResponse(200, [], 'OK', 'OK'));
+
+        self::assertFalse($consumer->track([
+            'userId' => 'user-1',
+            'event' => 'Deferred 503',
+            'messageId' => 'msg-503-later',
+        ]));
+        self::assertSame(DeliveryOutcomeKind::RetryableLater, $consumer->getLastDeliveryOutcome()?->kind);
+        self::assertSame('server-503', $consumer->getLastDeliveryOutcome()?->reason);
+        self::assertSame(10000, $consumer->getLastDeliveryOutcome()?->nextDelayMs);
+        self::assertSame(1, $consumer->getLastDeliveryOutcome()?->attempts);
+
+        // Advance to within max_blocking_retry_delay so flushDeferredBatches waits the remaining 500ms and succeeds.
+        $consumer->advanceVirtualTimeMs(9500);
+        self::assertTrue($consumer->flush());
+        self::assertSame(DeliveryOutcomeKind::Success, $consumer->getLastDeliveryOutcome()?->kind);
+        self::assertSame([500000], $consumer->recordedSleepsUs);
+        self::assertCount(2, $consumer->recordedRequests);
+        self::assertSame('1', $consumer->recordedRequests[1]['retryHeaders'][RetryPolicy::HEADER_RETRY_ATTEMPT]);
+        self::assertSame(
+            'server-503',
+            $consumer->recordedRequests[1]['retryHeaders'][RetryPolicy::HEADER_RETRY_REASON]
+        );
+
+        QueueConsumer::resetCooldowns();
+
+        // Trigger a 10s scope cooldown in one instance, then short-wait (<= 5s) in a peer instance.
+        $consumerA = new RetryTestConsumer('cooldown-peer-key', [
+            'data_plane_url' => 'http://cooldown-peer.local',
+            'ssl' => false,
+            'flush_at' => 1,
+            'max_blocking_retry_delay' => 5000,
+            'max_elapsed_retry_time' => 30000,
+            'retry_jitter_ratio' => 0,
+        ]);
+        $consumerA->enqueueTransportStep(
+            TransportResult::httpResponse(429, ['Retry-After' => '10'], 'Rate limited', 'Too Many Requests')
+        );
+        self::assertFalse($consumerA->track([
+            'userId' => 'user-1',
+            'event' => 'Peer 429',
+            'messageId' => 'msg-peer-1',
+        ]));
+        self::assertSame(DeliveryOutcomeKind::RateLimited, $consumerA->getLastDeliveryOutcome()?->kind);
+
+        $consumerB = new RetryTestConsumer('cooldown-peer-key', [
+            'data_plane_url' => 'http://cooldown-peer.local',
+            'ssl' => false,
+            'flush_at' => 1,
+            'max_blocking_retry_delay' => 5000,
+            'max_elapsed_retry_time' => 30000,
+            'retry_jitter_ratio' => 0,
+        ]);
+        $consumerB->setVirtualTimeMs(8500);
+        $consumerB->enqueueTransportStep(TransportResult::httpResponse(200, [], 'OK', 'OK'));
+
+        self::assertTrue($consumerB->track([
+            'userId' => 'user-1',
+            'event' => 'Peer Resume',
+            'messageId' => 'msg-peer-2',
+        ]));
+        self::assertSame([1500000], $consumerB->recordedSleepsUs);
+        self::assertCount(1, $consumerB->recordedRequests);
+    }
+
+    /**
+     * @template T
+     * @param callable():T $callback
+     * @return array{0:T,1:string}
+     */
+    private function captureErrorLog(callable $callback): array
+    {
+        $logFile = tempnam(sys_get_temp_dir(), 'rudder-php-sdk-retry-log-');
+        self::assertNotFalse($logFile);
+
+        $previousLog = ini_set('error_log', $logFile);
+        try {
+            $result = $callback();
+            $logContents = file_get_contents($logFile);
+            self::assertNotFalse($logContents);
+
+            return [$result, $logContents];
+        } finally {
+            if ($previousLog !== false) {
+                ini_set('error_log', $previousLog);
+            }
+            @unlink($logFile);
+        }
     }
 }

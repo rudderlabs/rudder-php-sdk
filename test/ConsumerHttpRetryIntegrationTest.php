@@ -1,0 +1,674 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Rudder\Test;
+
+use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
+use Rudder\Client;
+use Rudder\Consumer\LibCurl;
+use Rudder\Consumer\QueueConsumer;
+use Rudder\Consumer\Socket;
+use Rudder\DeliveryOutcomeKind;
+use Rudder\Retry\RetryPolicy;
+use Rudder\Rudder;
+use RuntimeException;
+
+class ConsumerHttpRetryIntegrationTest extends TestCase
+{
+    /**
+     * @var resource|null
+     */
+    private $serverProcess = null;
+
+    /**
+     * @var array<int,resource>
+     */
+    private array $serverPipes = [];
+
+    private string $tempDir = '';
+
+    protected function setUp(): void
+    {
+        QueueConsumer::resetCooldowns();
+        $clientProp = new ReflectionProperty(Rudder::class, 'client');
+        $clientProp->setValue(null, null);
+    }
+
+    protected function tearDown(): void
+    {
+        $this->stopFakeServer();
+        QueueConsumer::resetCooldowns();
+        $clientProp = new ReflectionProperty(Rudder::class, 'client');
+        $clientProp->setValue(null, null);
+    }
+
+    /**
+     * @return array<string,array{0:string}>
+     */
+    public static function consumerProvider(): array
+    {
+        return [
+            'lib_curl' => ['lib_curl'],
+            'socket' => ['socket'],
+        ];
+    }
+
+    /**
+     * @dataProvider consumerProvider
+     */
+    public function test429WithRetryAfterHonorsFloorAndSendsRetryHeaders(string $consumerType): void
+    {
+        $url = $this->startFakeServer([
+            [
+                'status' => 429,
+                'reason' => 'Too Many Requests',
+                'headers' => ['Retry-After' => '1'],
+                'body' => 'slow down',
+            ],
+            ['status' => 200, 'reason' => 'OK', 'headers' => [], 'body' => 'OK'],
+        ]);
+
+        $errors = [];
+        $client = new Client('wk-429-' . $consumerType, [
+            'consumer' => $consumerType,
+            'data_plane_url' => $url,
+            'ssl' => false,
+            'compress_request' => false,
+            'flush_at' => 1,
+            'max_retries' => 3,
+            'retry_jitter_ratio' => 0,
+            'error_handler' => static function (int $code, string $message) use (&$errors): void {
+                $errors[] = [$code, $message];
+            },
+        ]);
+
+        $start = microtime(true);
+        $ok = $client->track([
+            'userId' => 'user-429',
+            'event' => 'Retry 429 Event',
+            'messageId' => 'stable-id-429',
+        ]);
+        $elapsed = microtime(true) - $start;
+
+        self::assertTrue($ok);
+        self::assertGreaterThanOrEqual(0.95, $elapsed);
+        self::assertSame([], $errors);
+
+        $outcome = $client->getLastDeliveryOutcome();
+        self::assertNotNull($outcome);
+        self::assertSame(DeliveryOutcomeKind::Success, $outcome->kind);
+        self::assertSame(200, $outcome->statusCode);
+        self::assertSame(2, $outcome->attempts);
+
+        $requests = $this->readRecordedRequests();
+        self::assertCount(2, $requests);
+        self::assertArrayNotHasKey('rsa-retry-attempt', $requests[0]['headers']);
+        self::assertArrayNotHasKey('rsa-retry-reason', $requests[0]['headers']);
+        self::assertSame('1', $requests[1]['headers']['rsa-retry-attempt'] ?? null);
+        self::assertSame('server-429', $requests[1]['headers']['rsa-retry-reason'] ?? null);
+        self::assertArrayHasKey('rsa-since-last-attempt', $requests[1]['headers']);
+        self::assertArrayHasKey('rsa-since-first-attempt', $requests[1]['headers']);
+
+        $firstPayload = json_decode($requests[0]['body'], true, 512, JSON_THROW_ON_ERROR);
+        $secondPayload = json_decode($requests[1]['body'], true, 512, JSON_THROW_ON_ERROR);
+        self::assertSame('stable-id-429', $firstPayload['batch'][0]['messageId']);
+        self::assertSame('stable-id-429', $secondPayload['batch'][0]['messageId']);
+    }
+
+    /**
+     * @dataProvider terminalStatusProvider
+     */
+    public function testTerminalStatusesDoNotRetry(string $consumerType, int $statusCode, string $expectedReason): void
+    {
+        $url = $this->startFakeServer([
+            ['status' => $statusCode, 'reason' => 'Terminal', 'headers' => [], 'body' => 'rejected'],
+            ['status' => 200, 'reason' => 'OK', 'headers' => [], 'body' => 'OK'],
+        ]);
+
+        $errors = [];
+        $client = new Client('wk-term-' . $consumerType . '-' . $statusCode, [
+            'consumer' => $consumerType,
+            'data_plane_url' => $url,
+            'ssl' => false,
+            'compress_request' => false,
+            'flush_at' => 1,
+            'max_retries' => 3,
+            'error_handler' => static function (int $code, string $message) use (&$errors): void {
+                $errors[] = [$code, $message];
+            },
+        ]);
+
+        self::assertFalse($client->track(['userId' => 'user-term', 'event' => 'Terminal Event']));
+        self::assertCount(1, $this->readRecordedRequests());
+        self::assertCount(1, $errors);
+        self::assertSame($statusCode, $errors[0][0]);
+
+        $outcome = $client->getLastDeliveryOutcome();
+        self::assertNotNull($outcome);
+        self::assertSame(DeliveryOutcomeKind::Terminal, $outcome->kind);
+        self::assertSame($expectedReason, $outcome->reason);
+        self::assertSame($statusCode, $outcome->statusCode);
+        self::assertSame(1, $outcome->attempts);
+    }
+
+    /**
+     * @return array<string,array{0:string,1:int,2:string}>
+     */
+    public static function terminalStatusProvider(): array
+    {
+        $cases = [];
+        $statuses = [
+            301 => 'protocol-incompatible',
+            400 => 'bad-request',
+            401 => 'invalid-write-key',
+            403 => 'forbidden',
+            404 => 'not-found',
+            415 => 'unsupported-media-type',
+            422 => 'unprocessable-payload',
+        ];
+        foreach (['lib_curl', 'socket'] as $consumer) {
+            foreach ($statuses as $code => $reason) {
+                $cases["{$consumer}_{$code}"] = [$consumer, $code, $reason];
+            }
+        }
+
+        return $cases;
+    }
+
+    /**
+     * @dataProvider unknown4xxProvider
+     */
+    public function testUnknown4xxStatusesRetryWithExactReason(string $consumerType, int $statusCode): void
+    {
+        $url = $this->startFakeServer([
+            ['status' => $statusCode, 'reason' => 'Client Retryable', 'headers' => [], 'body' => 'retry me'],
+            ['status' => 200, 'reason' => 'OK', 'headers' => [], 'body' => 'OK'],
+        ]);
+
+        $client = new Client('wk-4xx-' . $consumerType . '-' . $statusCode, [
+            'consumer' => $consumerType,
+            'data_plane_url' => $url,
+            'ssl' => false,
+            'compress_request' => false,
+            'flush_at' => 1,
+            'max_retries' => 2,
+            'retry_base_delay' => 10,
+            'retry_jitter_ratio' => 0,
+        ]);
+
+        self::assertTrue($client->track(['userId' => 'user-4xx', 'event' => 'Unknown 4xx Event']));
+        $requests = $this->readRecordedRequests();
+        self::assertCount(2, $requests);
+        self::assertSame(
+            'server-' . $statusCode,
+            $requests[1]['headers']['rsa-retry-reason'] ?? null
+        );
+    }
+
+    /**
+     * @return array<string,array{0:string,1:int}>
+     */
+    public static function unknown4xxProvider(): array
+    {
+        $cases = [];
+        foreach (['lib_curl', 'socket'] as $consumer) {
+            foreach ([408, 418, 421, 425] as $code) {
+                $cases["{$consumer}_{$code}"] = [$consumer, $code];
+            }
+        }
+
+        return $cases;
+    }
+
+    /**
+     * @dataProvider consumerProvider
+     */
+    public function test413SplitsMultiEventBatchAndDropsSingleOversizedEvent(string $consumerType): void
+    {
+        $url = $this->startFakeServer([
+            ['status' => 413, 'reason' => 'Payload Too Large', 'headers' => [], 'body' => 'too large'],
+            ['status' => 200, 'reason' => 'OK', 'headers' => [], 'body' => 'OK'],
+            ['status' => 200, 'reason' => 'OK', 'headers' => [], 'body' => 'OK'],
+            ['status' => 413, 'reason' => 'Payload Too Large', 'headers' => [], 'body' => 'single too large'],
+        ]);
+
+        $errors = [];
+        $client = new Client('wk-413-' . $consumerType, [
+            'consumer' => $consumerType,
+            'data_plane_url' => $url,
+            'ssl' => false,
+            'compress_request' => false,
+            'flush_at' => 10,
+            'flush_interval' => 1000,
+            'error_handler' => static function (int $code, string $message) use (&$errors): void {
+                $errors[] = [$code, $message];
+            },
+        ]);
+
+        for ($i = 1; $i <= 4; $i++) {
+            self::assertTrue($client->track([
+                'userId' => 'user-413',
+                'event' => 'Split Event ' . $i,
+                'messageId' => 'split-msg-' . $i,
+            ]));
+        }
+
+        self::assertTrue($client->flush());
+        self::assertSame(DeliveryOutcomeKind::Success, $client->getLastDeliveryOutcome()?->kind);
+        self::assertSame([], $errors);
+
+        $requests = $this->readRecordedRequests();
+        self::assertCount(3, $requests);
+        $b0 = json_decode($requests[0]['body'], true, 512, JSON_THROW_ON_ERROR)['batch'];
+        $b1 = json_decode($requests[1]['body'], true, 512, JSON_THROW_ON_ERROR)['batch'];
+        $b2 = json_decode($requests[2]['body'], true, 512, JSON_THROW_ON_ERROR)['batch'];
+        self::assertCount(4, $b0);
+        self::assertCount(2, $b1);
+        self::assertCount(2, $b2);
+        self::assertSame(['split-msg-1', 'split-msg-2'], array_column($b1, 'messageId'));
+        self::assertSame(['split-msg-3', 'split-msg-4'], array_column($b2, 'messageId'));
+        self::assertArrayNotHasKey('rsa-retry-attempt', $requests[1]['headers']);
+        self::assertArrayNotHasKey('rsa-retry-attempt', $requests[2]['headers']);
+
+        self::assertTrue($client->track([
+            'userId' => 'user-413',
+            'event' => 'Single Oversized Event',
+            'messageId' => 'single-413',
+        ]));
+        self::assertFalse($client->flush());
+        self::assertCount(4, $this->readRecordedRequests());
+        self::assertCount(1, $errors);
+        self::assertSame(413, $errors[0][0]);
+        self::assertSame(DeliveryOutcomeKind::Terminal, $client->getLastDeliveryOutcome()?->kind);
+        self::assertSame('payload-too-large', $client->getLastDeliveryOutcome()?->reason);
+    }
+
+    /**
+     * @dataProvider consumerProvider
+     */
+    public function test429CooldownDefersWithoutHttpRequestsThenResumes(string $consumerType): void
+    {
+        $url = $this->startFakeServer([
+            [
+                'status' => 429,
+                'reason' => 'Too Many Requests',
+                'headers' => ['Retry-After' => '60'],
+                'body' => 'cooldown',
+            ],
+            ['status' => 200, 'reason' => 'OK', 'headers' => [], 'body' => 'OK'],
+            ['status' => 200, 'reason' => 'OK', 'headers' => [], 'body' => 'OK'],
+        ]);
+
+        $errors = [];
+        $options = [
+            'data_plane_url' => $url,
+            'ssl' => false,
+            'compress_request' => false,
+            'flush_at' => 1,
+            'flush_interval' => 1000,
+            'max_blocking_retry_delay' => 5000,
+            'retry_jitter_ratio' => 0,
+            'error_handler' => static function (int $code, string $message) use (&$errors): void {
+                $errors[] = [$code, $message];
+            },
+        ];
+
+        $consumer = $this->createVirtualClockConsumer($consumerType, 'wk-cooldown-' . $consumerType, $options);
+
+        self::assertFalse($consumer->track($this->sampleEvent('cool-1')));
+        self::assertCount(1, $this->readRecordedRequests());
+        self::assertSame([], $errors);
+        self::assertSame(DeliveryOutcomeKind::RateLimited, $consumer->getLastDeliveryOutcome()?->kind);
+        self::assertSame(60000, $consumer->getLastDeliveryOutcome()?->retryAfterMs);
+
+        // Follow-up events during cooldown must not perform HTTP requests or consume attempts.
+        $consumer->advanceClock(10000);
+        self::assertFalse($consumer->track($this->sampleEvent('cool-2')));
+        self::assertCount(1, $this->readRecordedRequests());
+        self::assertSame([], $errors);
+        self::assertSame(DeliveryOutcomeKind::RateLimited, $consumer->getLastDeliveryOutcome()?->kind);
+        self::assertSame(0, $consumer->getLastDeliveryOutcome()?->attempts);
+
+        // Advancing past the 60s cooldown flushes the deferred batch and the newly queued event.
+        $consumer->advanceClock(51000);
+        self::assertTrue($consumer->flush());
+
+        $requests = $this->readRecordedRequests();
+        self::assertCount(3, $requests);
+        self::assertSame('1', $requests[1]['headers'][strtolower(RetryPolicy::HEADER_RETRY_ATTEMPT)] ?? null);
+        self::assertSame('server-429', $requests[1]['headers'][strtolower(RetryPolicy::HEADER_RETRY_REASON)] ?? null);
+        self::assertSame('61000', $requests[1]['headers'][strtolower(RetryPolicy::HEADER_SINCE_LAST_ATTEMPT)] ?? null);
+        self::assertSame('61000', $requests[1]['headers'][strtolower(RetryPolicy::HEADER_SINCE_FIRST_ATTEMPT)] ?? null);
+
+        $deferredBody = json_decode($requests[1]['body'], true, 512, JSON_THROW_ON_ERROR);
+        $followUpBody = json_decode($requests[2]['body'], true, 512, JSON_THROW_ON_ERROR);
+        self::assertSame('cool-1', $deferredBody['batch'][0]['messageId']);
+        self::assertSame('cool-2', $followUpBody['batch'][0]['messageId']);
+    }
+
+    /**
+     * @dataProvider consumerProvider
+     */
+    public function testTruncatedBodyAfterHeadersPreservesStatusClassification(string $consumerType): void
+    {
+        $url = $this->startFakeServer([
+            [
+                'status' => 200,
+                'reason' => 'OK',
+                'headers' => [],
+                'body' => 'truncated.',
+                'truncatedContentLength' => 100,
+                'closeAfterResponse' => true,
+            ],
+            [
+                'status' => 401,
+                'reason' => 'Unauthorized',
+                'headers' => [],
+                'body' => 'truncated.',
+                'truncatedContentLength' => 100,
+                'closeAfterResponse' => true,
+            ],
+        ]);
+
+        Rudder::init('wk-trunc-' . $consumerType, [
+            'consumer' => $consumerType,
+            'data_plane_url' => $url,
+            'ssl' => false,
+            'compress_request' => false,
+            'flush_at' => 1,
+            'max_retries' => 3,
+        ]);
+
+        self::assertTrue(Rudder::track(['userId' => 'u-trunc', 'event' => 'Truncated 200']));
+        self::assertSame(DeliveryOutcomeKind::Success, Rudder::getLastDeliveryOutcome()?->kind);
+
+        self::assertFalse(Rudder::track(['userId' => 'u-trunc', 'event' => 'Truncated 401']));
+        self::assertSame(DeliveryOutcomeKind::Terminal, Rudder::getLastDeliveryOutcome()?->kind);
+        self::assertSame('invalid-write-key', Rudder::getLastDeliveryOutcome()?->reason);
+        self::assertCount(2, $this->readRecordedRequests());
+    }
+
+    /**
+     * @dataProvider consumerProvider
+     */
+    public function testStalledRequestBeforeHeadersStopsAtElapsedDeadline(string $consumerType): void
+    {
+        $url = $this->startFakeServer([
+            [
+                'status' => 200,
+                'reason' => 'OK',
+                'headers' => [],
+                'body' => 'late',
+                'delayMs' => 1500,
+                'closeAfterResponse' => true,
+            ],
+            ['status' => 200, 'reason' => 'OK', 'headers' => [], 'body' => 'OK'],
+        ]);
+
+        $client = new Client('wk-stall-' . $consumerType, [
+            'consumer' => $consumerType,
+            'data_plane_url' => $url,
+            'ssl' => false,
+            'compress_request' => false,
+            'flush_at' => 1,
+            'max_retries' => 3,
+            'max_elapsed_retry_time' => 200,
+        ]);
+
+        $start = microtime(true);
+        self::assertFalse($client->track(['userId' => 'u-stall', 'event' => 'Stalled Event']));
+        $elapsed = microtime(true) - $start;
+
+        self::assertLessThan(1.2, $elapsed);
+        $outcome = $client->getLastDeliveryOutcome();
+        self::assertNotNull($outcome);
+        self::assertSame(DeliveryOutcomeKind::RetryExhausted, $outcome->kind);
+        self::assertSame('client-timeout', $outcome->reason);
+        self::assertSame(1, $outcome->attempts);
+        self::assertCount(1, $this->readRecordedRequests());
+    }
+
+    /**
+     * @param array<string,mixed> $options
+     * @return LibCurl|Socket
+     */
+    private function createVirtualClockConsumer(string $consumerType, string $secret, array $options): QueueConsumer
+    {
+        if ($consumerType === 'socket') {
+            return new class ($secret, $options) extends Socket {
+                private int $clockMs = 1_000_000;
+
+                public function advanceClock(int $deltaMs): void
+                {
+                    $this->clockMs += $deltaMs;
+                }
+
+                protected function monotonicTimeMs(): int
+                {
+                    return $this->clockMs;
+                }
+
+                protected function sleepMicroseconds(int $microseconds): void
+                {
+                    if ($microseconds > 0) {
+                        $this->clockMs += (int)round($microseconds / 1000);
+                    }
+                }
+            };
+        }
+
+        return new class ($secret, $options) extends LibCurl {
+            private int $clockMs = 1_000_000;
+
+            public function advanceClock(int $deltaMs): void
+            {
+                $this->clockMs += $deltaMs;
+            }
+
+            protected function monotonicTimeMs(): int
+            {
+                return $this->clockMs;
+            }
+
+            protected function sleepMicroseconds(int $microseconds): void
+            {
+                if ($microseconds > 0) {
+                    $this->clockMs += (int)round($microseconds / 1000);
+                }
+            }
+        };
+    }
+
+    /**
+     * @return array<string,mixed>
+     */
+    private function sampleEvent(string $messageId): array
+    {
+        return [
+            'type' => 'track',
+            'userId' => 'cooldown-user',
+            'event' => 'Cooldown Event',
+            'properties' => (object)[],
+            'timestamp' => date('c'),
+            'messageId' => $messageId,
+            'channel' => 'server',
+            'context' => [
+                'library' => [
+                    'name' => 'rudder-analytics-php',
+                    'version' => 'test',
+                    'consumer' => 'lib_curl',
+                ],
+            ],
+        ];
+    }
+
+    /**
+     * @param array<int,array<string,mixed>> $steps
+     */
+    private function startFakeServer(array $steps): string
+    {
+        $this->stopFakeServer();
+        $dir = sys_get_temp_dir() . '/rudder-php-fake-' . bin2hex(random_bytes(6));
+        mkdir($dir, 0777, true);
+        $this->tempDir = $dir;
+
+        file_put_contents($dir . '/steps.json', json_encode($steps, JSON_THROW_ON_ERROR));
+        file_put_contents($dir . '/requests.jsonl', '');
+
+        $serverScript = <<<'PHP'
+<?php
+$dir = $argv[1];
+$server = stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
+if ($server === false) {
+    fwrite(STDERR, $errstr . "\n");
+    exit(1);
+}
+$name = stream_socket_get_name($server, false);
+file_put_contents($dir . '/addr.txt', $name);
+$steps = json_decode(file_get_contents($dir . '/steps.json'), true);
+
+while (!file_exists($dir . '/stop')) {
+    $read = [$server];
+    $write = null;
+    $except = null;
+    $changed = @stream_select($read, $write, $except, 0, 50000);
+    if ($changed === false || $changed === 0) {
+        continue;
+    }
+    $conn = @stream_socket_accept($server, 0);
+    if (!is_resource($conn)) {
+        continue;
+    }
+    stream_set_timeout($conn, 5);
+    while (!feof($conn) && !file_exists($dir . '/stop')) {
+        $requestLine = @fgets($conn, 8192);
+        if ($requestLine === false || trim($requestLine) === '') {
+            break;
+        }
+        $parts = explode(' ', trim($requestLine), 3);
+        $method = $parts[0] ?? '';
+        $uri = $parts[1] ?? '';
+        $headers = [];
+        while (($line = @fgets($conn, 8192)) !== false) {
+            if (rtrim($line, "\r\n") === '') {
+                break;
+            }
+            $hp = explode(':', $line, 2);
+            if (count($hp) === 2) {
+                $headers[strtolower(trim($hp[0]))] = trim($hp[1]);
+            }
+        }
+        $contentLength = (int)($headers['content-length'] ?? 0);
+        $body = '';
+        while (strlen($body) < $contentLength && !feof($conn)) {
+            $chunk = @fread($conn, $contentLength - strlen($body));
+            if ($chunk === false || $chunk === '') {
+                break;
+            }
+            $body .= $chunk;
+        }
+        file_put_contents(
+            $dir . '/requests.jsonl',
+            json_encode(['method' => $method, 'uri' => $uri, 'headers' => $headers, 'body' => $body]) . "\n",
+            FILE_APPEND
+        );
+        $step = array_shift($steps) ?? ['status' => 200, 'reason' => 'OK', 'headers' => [], 'body' => 'OK'];
+        $delayMs = (int)($step['delayMs'] ?? 0);
+        if ($delayMs > 0) {
+            usleep($delayMs * 1000);
+        }
+        $status = (int)($step['status'] ?? 200);
+        $reason = (string)($step['reason'] ?? 'OK');
+        $respBody = (string)($step['body'] ?? '');
+        $announcedLen = $step['truncatedContentLength'] ?? strlen($respBody);
+        $closeAfter = (bool)($step['closeAfterResponse'] ?? false)
+            || strtolower($headers['connection'] ?? '') === 'close';
+        $raw = "HTTP/1.1 {$status} {$reason}\r\n";
+        foreach (($step['headers'] ?? []) as $hn => $hv) {
+            $raw .= "{$hn}: {$hv}\r\n";
+        }
+        $raw .= "Content-Length: {$announcedLen}\r\n";
+        if ($closeAfter) {
+            $raw .= "Connection: close\r\n";
+        }
+        $raw .= "\r\n" . $respBody;
+        @fwrite($conn, $raw);
+        @fflush($conn);
+        if ($closeAfter) {
+            break;
+        }
+    }
+    @fclose($conn);
+}
+@fclose($server);
+PHP;
+        file_put_contents($dir . '/server.php', $serverScript);
+
+        $pipes = [];
+        $this->serverProcess = proc_open(
+            [PHP_BINARY, $dir . '/server.php', $dir],
+            [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']],
+            $pipes
+        );
+        self::assertIsResource($this->serverProcess);
+        $this->serverPipes = $pipes;
+
+        $deadline = microtime(true) + 3.0;
+        while (!file_exists($dir . '/addr.txt') && microtime(true) < $deadline) {
+            usleep(10000);
+        }
+
+        if (!file_exists($dir . '/addr.txt')) {
+            throw new RuntimeException('Fake HTTP server failed to bind.');
+        }
+
+        return 'http://' . trim((string)file_get_contents($dir . '/addr.txt'));
+    }
+
+    private function stopFakeServer(): void
+    {
+        if ($this->tempDir !== '' && is_dir($this->tempDir)) {
+            @file_put_contents($this->tempDir . '/stop', '1');
+        }
+
+        if (is_resource($this->serverProcess)) {
+            @proc_terminate($this->serverProcess);
+            @proc_close($this->serverProcess);
+            $this->serverProcess = null;
+        }
+
+        foreach ($this->serverPipes as $pipe) {
+            if (is_resource($pipe)) {
+                @fclose($pipe);
+            }
+        }
+        $this->serverPipes = [];
+
+        if ($this->tempDir !== '' && is_dir($this->tempDir)) {
+            $files = glob($this->tempDir . '/*') ?: [];
+            foreach ($files as $file) {
+                @unlink($file);
+            }
+            @rmdir($this->tempDir);
+            $this->tempDir = '';
+        }
+    }
+
+    /**
+     * @return array<int,array{method:string,uri:string,headers:array<string,string>,body:string}>
+     */
+    private function readRecordedRequests(): array
+    {
+        $lines = file($this->tempDir . '/requests.jsonl', FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+        if ($lines === false) {
+            return [];
+        }
+
+        return array_map(
+            static fn (string $line): array => json_decode($line, true, 512, JSON_THROW_ON_ERROR),
+            $lines
+        );
+    }
+}

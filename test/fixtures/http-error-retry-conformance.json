@@ -1,0 +1,1072 @@
+{
+  "$schema": "../schemas/conformance-fixture.schema.json",
+  "schemaVersion": "1.0",
+  "spec": {
+    "id": "sdk-http-error-retry",
+    "title": "RudderStack SDK HTTP Error and Retry Architecture",
+    "requirements": "../requirements.yaml"
+  },
+  "defaults": {
+    "now": "2026-06-08T10:00:00Z",
+    "runtimeProfile": "sync_no_queue",
+    "clientBackoffMs": 1000,
+    "rateLimitFallbackMs": 30000,
+    "cooldownScopeForIngestion429": "source_write_key"
+  },
+  "fixtures": [
+    {
+      "id": "http_200_success",
+      "title": "HTTP 200 completes delivery",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-001", "SDK-HTTP-RETRY-014"],
+      "input": {
+        "delivery": { "kind": "response", "status": 200, "headers": {} },
+        "context": { "endpoint": "ingestion" }
+      },
+      "expected": {
+        "classification": "success",
+        "cooldownScope": "none",
+        "retryHeaders": "absent",
+        "queueAction": "remove_or_complete"
+      }
+    },
+    {
+      "id": "http_301_final_terminal_redirect",
+      "title": "Unfollowed redirect final response is terminal",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-001", "SDK-HTTP-RETRY-014"],
+      "input": {
+        "delivery": { "kind": "response", "status": 301, "headers": {} },
+        "context": { "endpoint": "ingestion", "redirectsAlreadyResolved": false }
+      },
+      "expected": {
+        "classification": "terminal",
+        "reason": "protocol-incompatible",
+        "cooldownScope": "none",
+        "retryHeaders": "absent",
+        "terminalAction": "surface_config_error"
+      }
+    },
+    {
+      "id": "http_400_terminal_bad_request",
+      "title": "HTTP 400 does not retry unchanged payload",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-001", "SDK-HTTP-RETRY-002", "SDK-HTTP-RETRY-013", "SDK-HTTP-RETRY-014"],
+      "input": {
+        "delivery": { "kind": "response", "status": 400, "headers": {} },
+        "context": { "endpoint": "ingestion" }
+      },
+      "expected": {
+        "classification": "terminal",
+        "reason": "bad-request",
+        "cooldownScope": "none",
+        "retryHeaders": "absent",
+        "terminalAction": "drop_or_report_bad_payload"
+      }
+    },
+    {
+      "id": "http_401_terminal_invalid_write_key",
+      "title": "HTTP 401 pauses or stops upload until config changes",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-002", "SDK-HTTP-RETRY-013", "SDK-HTTP-RETRY-014"],
+      "input": {
+        "delivery": { "kind": "response", "status": 401, "headers": {} },
+        "context": { "endpoint": "ingestion" }
+      },
+      "expected": {
+        "classification": "terminal",
+        "reason": "invalid-write-key",
+        "terminalAction": "pause_or_stop_until_config_changes",
+        "retryHeaders": "absent"
+      }
+    },
+    {
+      "id": "http_403_terminal_forbidden",
+      "title": "HTTP 403 is terminal authorization or configuration behavior",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-002", "SDK-HTTP-RETRY-013", "SDK-HTTP-RETRY-014"],
+      "input": {
+        "delivery": { "kind": "response", "status": 403, "headers": {} },
+        "context": { "endpoint": "ingestion" }
+      },
+      "expected": {
+        "classification": "terminal",
+        "reason": "forbidden",
+        "terminalAction": "surface_authorization_or_dataplane_config_error",
+        "retryHeaders": "absent"
+      }
+    },
+    {
+      "id": "http_404_terminal_config",
+      "title": "HTTP 404 is terminal source or endpoint configuration behavior",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-002", "SDK-HTTP-RETRY-013", "SDK-HTTP-RETRY-014"],
+      "input": {
+        "delivery": { "kind": "response", "status": 404, "headers": {} },
+        "context": { "endpoint": "ingestion" }
+      },
+      "expected": {
+        "classification": "terminal",
+        "reason": "not-found",
+        "terminalAction": "pause_source_or_surface_endpoint_config_error",
+        "retryHeaders": "absent"
+      }
+    },
+    {
+      "id": "http_413_multi_event_batch_split_or_drop",
+      "title": "HTTP 413 multi-event batch can split only when SDK supports it",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-002", "SDK-HTTP-RETRY-013", "SDK-HTTP-RETRY-014"],
+      "input": {
+        "delivery": { "kind": "response", "status": 413, "headers": {} },
+        "context": { "endpoint": "ingestion", "batchEventCount": 10, "sdkCanSplitBatch": true }
+      },
+      "expected": {
+        "classification": "terminal",
+        "reason": "payload-too-large",
+        "terminalAction": "split_if_supported_otherwise_drop_or_report",
+        "retryHeaders": "absent",
+        "notes": "The same oversized payload must not be retried unchanged."
+      }
+    },
+    {
+      "id": "http_413_single_event_terminal",
+      "title": "HTTP 413 single event is terminal payload-too-large",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-002", "SDK-HTTP-RETRY-013", "SDK-HTTP-RETRY-014"],
+      "input": {
+        "delivery": { "kind": "response", "status": 413, "headers": {} },
+        "context": { "endpoint": "ingestion", "batchEventCount": 1, "sdkCanSplitBatch": false }
+      },
+      "expected": {
+        "classification": "terminal",
+        "reason": "payload-too-large",
+        "terminalAction": "drop_or_report_oversized_payload",
+        "retryHeaders": "absent"
+      }
+    },
+    {
+      "id": "http_415_terminal_unsupported_media_type",
+      "title": "HTTP 415 is terminal unsupported media type",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-002", "SDK-HTTP-RETRY-013", "SDK-HTTP-RETRY-014"],
+      "input": {
+        "delivery": { "kind": "response", "status": 415, "headers": {} },
+        "context": { "endpoint": "ingestion" }
+      },
+      "expected": {
+        "classification": "terminal",
+        "reason": "unsupported-media-type",
+        "terminalAction": "surface_sdk_or_gateway_content_type_error",
+        "retryHeaders": "absent"
+      }
+    },
+    {
+      "id": "http_422_terminal_unprocessable",
+      "title": "HTTP 422 does not retry unchanged payload",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-002", "SDK-HTTP-RETRY-013", "SDK-HTTP-RETRY-014"],
+      "input": {
+        "delivery": { "kind": "response", "status": 422, "headers": {} },
+        "context": { "endpoint": "ingestion" }
+      },
+      "expected": {
+        "classification": "terminal",
+        "reason": "unprocessable-payload",
+        "terminalAction": "drop_or_report_schema_or_content_issue",
+        "retryHeaders": "absent"
+      }
+    },
+    {
+      "id": "http_429_no_retry_after",
+      "title": "HTTP 429 without Retry-After is retryable and uses fallback cooldown",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-002", "SDK-HTTP-RETRY-008", "SDK-HTTP-RETRY-011", "SDK-HTTP-RETRY-014"],
+      "applicability": ["queued-http-delivery-sdks"],
+      "input": {
+        "delivery": { "kind": "response", "status": 429, "headers": {} },
+        "context": { "runtimeProfile": "server_async_in_memory", "endpoint": "ingestion", "dataPlaneUrl": "https://example.dataplane", "writeKey": "wk_123" },
+        "profile": { "clientBackoffMs": 1000, "rateLimitFallbackMs": 30000 }
+      },
+      "expected": {
+        "classification": "retryable",
+        "reason": "server-429",
+        "retryAfterMs": null,
+        "delayFloorMs": 30000,
+        "cooldownScope": "source_write_key",
+        "queueAction": "requeue_and_pause_scope"
+      }
+    },
+    {
+      "id": "http_429_retry_after_seconds",
+      "title": "HTTP 429 Retry-After delay-seconds is parsed and used as floor",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-002", "SDK-HTTP-RETRY-003", "SDK-HTTP-RETRY-004", "SDK-HTTP-RETRY-008", "SDK-HTTP-RETRY-011", "SDK-HTTP-RETRY-014"],
+      "applicability": ["queued-http-delivery-sdks"],
+      "input": {
+        "delivery": { "kind": "response", "status": 429, "headers": { "Retry-After": "120" } },
+        "context": { "runtimeProfile": "server_async_in_memory", "endpoint": "ingestion", "dataPlaneUrl": "https://example.dataplane", "writeKey": "wk_123" },
+        "profile": { "clientBackoffMs": 1000 }
+      },
+      "expected": {
+        "classification": "retryable",
+        "reason": "server-429",
+        "retryAfterMs": 120000,
+        "delayFloorMs": 120000,
+        "cooldownScope": "source_write_key",
+        "queueAction": "requeue_and_pause_scope"
+      }
+    },
+    {
+      "id": "http_429_retry_after_http_date_unsupported",
+      "title": "HTTP 429 Retry-After HTTP-date is unsupported for V1 and falls back",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-002", "SDK-HTTP-RETRY-003", "SDK-HTTP-RETRY-008", "SDK-HTTP-RETRY-011", "SDK-HTTP-RETRY-014"],
+      "applicability": ["queued-http-delivery-sdks"],
+      "input": {
+        "delivery": { "kind": "response", "status": 429, "headers": { "Retry-After": "Mon, 08 Jun 2026 10:02:00 GMT" } },
+        "context": { "runtimeProfile": "server_async_in_memory", "endpoint": "ingestion", "now": "2026-06-08T10:00:00Z", "dataPlaneUrl": "https://example.dataplane", "writeKey": "wk_123" },
+        "profile": { "clientBackoffMs": 1000, "rateLimitFallbackMs": 30000 }
+      },
+      "expected": {
+        "classification": "retryable",
+        "reason": "server-429",
+        "retryAfterMs": null,
+        "delayFloorMs": 30000,
+        "cooldownScope": "source_write_key",
+        "queueAction": "requeue_and_pause_scope"
+      }
+    },
+    {
+      "id": "http_429_retry_after_invalid",
+      "title": "HTTP 429 invalid Retry-After falls back to retry policy",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-003", "SDK-HTTP-RETRY-011", "SDK-HTTP-RETRY-014"],
+      "applicability": ["queued-http-delivery-sdks"],
+      "input": {
+        "delivery": { "kind": "response", "status": 429, "headers": { "Retry-After": "later-ish" } },
+        "context": { "runtimeProfile": "server_async_in_memory", "endpoint": "ingestion", "dataPlaneUrl": "https://example.dataplane", "writeKey": "wk_123" },
+        "profile": { "clientBackoffMs": 1000, "rateLimitFallbackMs": 30000 }
+      },
+      "expected": {
+        "classification": "retryable",
+        "reason": "server-429",
+        "retryAfterMs": null,
+        "delayFloorMs": 30000,
+        "cooldownScope": "source_write_key",
+        "queueAction": "requeue_and_pause_scope"
+      }
+    },
+    {
+      "id": "no_queue_http_429_no_retry_after",
+      "title": "No-queue HTTP 429 uses per-call backoff without cooldown",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-002", "SDK-HTTP-RETRY-008", "SDK-HTTP-RETRY-014"],
+      "applicability": ["async-no-queue", "sync-no-queue"],
+      "input": {
+        "delivery": {
+          "kind": "response",
+          "status": 429,
+          "headers": {}
+        },
+        "context": {
+          "endpoint": "ingestion",
+          "now": "2026-06-08T10:00:00Z",
+          "elapsedRetryTimeMs": 0
+        },
+        "profile": {
+          "clientBackoffMs": 1000,
+          "jitterMs": 0,
+          "maxElapsedRetryTimeMs": 30000,
+          "maxBlockingRetryDelayMs": 5000
+        }
+      },
+      "expected": {
+        "classification": "retryable",
+        "reason": "server-429",
+        "retryAfterMs": null,
+        "delayFloorMs": 1000,
+        "cooldownScope": "none",
+        "waitScheduled": true,
+        "queueAction": "wait_then_retry_in_same_call"
+      }
+    },
+    {
+      "id": "no_queue_http_429_retry_after_seconds",
+      "title": "No-queue HTTP 429 honors delay-seconds without cooldown",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-002", "SDK-HTTP-RETRY-003", "SDK-HTTP-RETRY-004", "SDK-HTTP-RETRY-008", "SDK-HTTP-RETRY-014"],
+      "applicability": ["async-no-queue", "sync-no-queue"],
+      "input": {
+        "delivery": {
+          "kind": "response",
+          "status": 429,
+          "headers": {
+            "Retry-After": "2"
+          }
+        },
+        "context": {
+          "endpoint": "ingestion",
+          "now": "2026-06-08T10:00:00Z",
+          "elapsedRetryTimeMs": 0
+        },
+        "profile": {
+          "clientBackoffMs": 1000,
+          "jitterMs": 0,
+          "maxElapsedRetryTimeMs": 30000,
+          "maxBlockingRetryDelayMs": 5000
+        }
+      },
+      "expected": {
+        "classification": "retryable",
+        "reason": "server-429",
+        "retryAfterMs": 2000,
+        "delayFloorMs": 2000,
+        "cooldownScope": "none",
+        "waitScheduled": true,
+        "queueAction": "wait_then_retry_in_same_call"
+      }
+    },
+    {
+      "id": "no_queue_http_429_retry_after_http_date_unsupported",
+      "title": "No-queue HTTP-date falls back to per-call backoff",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-002", "SDK-HTTP-RETRY-003", "SDK-HTTP-RETRY-008", "SDK-HTTP-RETRY-014"],
+      "applicability": ["async-no-queue", "sync-no-queue"],
+      "input": {
+        "delivery": {
+          "kind": "response",
+          "status": 429,
+          "headers": {
+            "Retry-After": "Mon, 08 Jun 2026 10:02:00 GMT"
+          }
+        },
+        "context": {
+          "endpoint": "ingestion",
+          "now": "2026-06-08T10:00:00Z",
+          "elapsedRetryTimeMs": 0
+        },
+        "profile": {
+          "clientBackoffMs": 1000,
+          "jitterMs": 0,
+          "maxElapsedRetryTimeMs": 30000,
+          "maxBlockingRetryDelayMs": 5000
+        }
+      },
+      "expected": {
+        "classification": "retryable",
+        "reason": "server-429",
+        "retryAfterMs": null,
+        "delayFloorMs": 1000,
+        "cooldownScope": "none",
+        "waitScheduled": true,
+        "queueAction": "wait_then_retry_in_same_call"
+      }
+    },
+    {
+      "id": "no_queue_http_429_retry_after_invalid",
+      "title": "No-queue invalid Retry-After falls back to per-call backoff",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-003", "SDK-HTTP-RETRY-008", "SDK-HTTP-RETRY-014"],
+      "applicability": ["async-no-queue", "sync-no-queue"],
+      "input": {
+        "delivery": {
+          "kind": "response",
+          "status": 429,
+          "headers": {
+            "Retry-After": "later-ish"
+          }
+        },
+        "context": {
+          "endpoint": "ingestion",
+          "now": "2026-06-08T10:00:00Z",
+          "elapsedRetryTimeMs": 0
+        },
+        "profile": {
+          "clientBackoffMs": 1000,
+          "jitterMs": 0,
+          "maxElapsedRetryTimeMs": 30000,
+          "maxBlockingRetryDelayMs": 5000
+        }
+      },
+      "expected": {
+        "classification": "retryable",
+        "reason": "server-429",
+        "retryAfterMs": null,
+        "delayFloorMs": 1000,
+        "cooldownScope": "none",
+        "waitScheduled": true,
+        "queueAction": "wait_then_retry_in_same_call"
+      }
+    },
+    {
+      "id": "no_queue_stalled_request_exhausts_elapsed_budget",
+      "title": "No-queue stalled request ends at the elapsed deadline",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-005", "SDK-HTTP-RETRY-014"],
+      "applicability": ["async-no-queue", "sync-no-queue"],
+      "input": {
+        "delivery": {
+          "kind": "state"
+        },
+        "context": {
+          "requestState": "pending",
+          "firstAttemptStartedAtMs": 0,
+          "attempts": 1,
+          "advanceClockToMs": 30000
+        },
+        "profile": {
+          "maxElapsedRetryTimeMs": 30000
+        }
+      },
+      "expected": {
+        "classification": "retryable",
+        "reason": "client-timeout",
+        "requestTimeoutMs": 30000,
+        "completionTimeMs": 30000,
+        "attempts": 1,
+        "additionalHttpRequests": 0,
+        "cooldownScope": "none",
+        "queueAction": "return_retry_exhausted_to_caller"
+      }
+    },
+    {
+      "id": "no_queue_retry_wakeup_after_deadline",
+      "title": "No-queue late wakeup starts no new HTTP attempt",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-005", "SDK-HTTP-RETRY-014"],
+      "applicability": ["async-no-queue", "sync-no-queue"],
+      "input": {
+        "delivery": {
+          "kind": "state"
+        },
+        "context": {
+          "firstAttemptStartedAtMs": 0,
+          "previousFailureReason": "server-503",
+          "attemptsBeforeWait": 1,
+          "elapsedBeforeWaitMs": 29000,
+          "scheduledDelayMs": 100,
+          "wakeupAtMs": 30001
+        },
+        "profile": {
+          "maxElapsedRetryTimeMs": 30000
+        }
+      },
+      "expected": {
+        "classification": "retryable",
+        "reason": "server-503",
+        "attemptsAfterWakeup": 1,
+        "additionalHttpRequests": 0,
+        "cooldownScope": "none",
+        "queueAction": "return_retry_exhausted_to_caller"
+      }
+    },
+    {
+      "id": "no_queue_response_at_deadline_is_classified",
+      "title": "No-queue complete response near the deadline is classified, not timed out",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-005", "SDK-HTTP-RETRY-014"],
+      "applicability": ["async-no-queue", "sync-no-queue"],
+      "input": {
+        "delivery": {
+          "kind": "response",
+          "status": 200,
+          "headers": {}
+        },
+        "context": {
+          "firstAttemptStartedAtMs": 0,
+          "attempts": 1,
+          "responseCompletedAtMs": 29999,
+          "resultInspectedAtMs": 30001
+        },
+        "profile": {
+          "maxElapsedRetryTimeMs": 30000
+        }
+      },
+      "expected": {
+        "classification": "success",
+        "attempts": 1,
+        "additionalHttpRequests": 0,
+        "cooldownScope": "none",
+        "queueAction": "return_success_to_caller",
+        "notes": "Only a request that the deadline interrupts reports client-timeout. A delivered event must not be reported as a timeout."
+      }
+    },
+    {
+      "id": "no_queue_body_read_failure_keeps_status_classification",
+      "title": "No-queue truncated response body does not change the status classification",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-005", "SDK-HTTP-RETRY-014"],
+      "applicability": ["async-no-queue", "sync-no-queue"],
+      "input": {
+        "delivery": {
+          "kind": "response",
+          "status": 401,
+          "headers": {}
+        },
+        "context": {
+          "bodyRead": "truncated",
+          "contentLength": 100,
+          "bodyBytesReceived": 10
+        }
+      },
+      "expected": {
+        "classification": "terminal",
+        "reason": "invalid-write-key",
+        "attempts": 1,
+        "additionalHttpRequests": 0,
+        "cooldownScope": "none",
+        "terminalAction": "return_terminal_error_to_caller",
+        "notes": "The status line and headers decide the outcome. A truncated or stalled body must not turn a terminal status into a retryable transport failure, drop Retry-After from a retryable status, or report a delivered 2xx as a failure."
+      }
+    },
+    {
+      "id": "http_500_retryable",
+      "title": "HTTP 500 is retryable server failure",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-002", "SDK-HTTP-RETRY-008", "SDK-HTTP-RETRY-014"],
+      "input": {
+        "delivery": { "kind": "response", "status": 500, "headers": {} },
+        "context": { "endpoint": "ingestion" },
+        "profile": { "clientBackoffMs": 1000 }
+      },
+      "expected": {
+        "classification": "retryable",
+        "reason": "server-500",
+        "delayFloorMs": 1000,
+        "cooldownScope": "none",
+        "queueAction": "requeue"
+      }
+    },
+    {
+      "id": "http_502_retryable",
+      "title": "HTTP 502 is retryable server failure",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-002", "SDK-HTTP-RETRY-008", "SDK-HTTP-RETRY-014"],
+      "input": {
+        "delivery": { "kind": "response", "status": 502, "headers": {} },
+        "context": { "endpoint": "ingestion" },
+        "profile": { "clientBackoffMs": 1000 }
+      },
+      "expected": {
+        "classification": "retryable",
+        "reason": "server-502",
+        "delayFloorMs": 1000,
+        "cooldownScope": "none",
+        "queueAction": "requeue"
+      }
+    },
+    {
+      "id": "http_503_retryable",
+      "title": "HTTP 503 without Retry-After is retryable",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-002", "SDK-HTTP-RETRY-008", "SDK-HTTP-RETRY-014"],
+      "input": {
+        "delivery": { "kind": "response", "status": 503, "headers": {} },
+        "context": { "endpoint": "ingestion" },
+        "profile": { "clientBackoffMs": 1000 }
+      },
+      "expected": {
+        "classification": "retryable",
+        "reason": "server-503",
+        "delayFloorMs": 1000,
+        "cooldownScope": "none",
+        "queueAction": "requeue"
+      }
+    },
+    {
+      "id": "http_503_retry_after_seconds",
+      "title": "HTTP 503 Retry-After delay-seconds is honored when present",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-003", "SDK-HTTP-RETRY-004", "SDK-HTTP-RETRY-014"],
+      "input": {
+        "delivery": { "kind": "response", "status": 503, "headers": { "Retry-After": "120" } },
+        "context": { "endpoint": "ingestion", "serverExposesCooldownScope": false },
+        "profile": { "clientBackoffMs": 1000 }
+      },
+      "expected": {
+        "classification": "retryable",
+        "reason": "server-503",
+        "retryAfterMs": 120000,
+        "delayFloorMs": 120000,
+        "cooldownScope": "none",
+        "queueAction": "requeue"
+      }
+    },
+    {
+      "id": "http_504_retryable",
+      "title": "HTTP 504 is retryable server failure",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-002", "SDK-HTTP-RETRY-008", "SDK-HTTP-RETRY-014"],
+      "input": {
+        "delivery": { "kind": "response", "status": 504, "headers": {} },
+        "context": { "endpoint": "ingestion" },
+        "profile": { "clientBackoffMs": 1000 }
+      },
+      "expected": {
+        "classification": "retryable",
+        "reason": "server-504",
+        "delayFloorMs": 1000,
+        "cooldownScope": "none",
+        "queueAction": "requeue"
+      }
+    },
+    {
+      "id": "retry_delay_uses_bounded_exponential_profile",
+      "title": "Retry delay follows the runtime exponential backoff profile",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-017"],
+      "input": {
+        "delivery": { "kind": "state" },
+        "state": {
+          "previousFailureReason": "server-500",
+          "retryAttemptIndex": 2,
+          "attemptIndexBase": "zero"
+        },
+        "profile": {
+          "baseDelayMs": 3000,
+          "exponentialBase": 2,
+          "maxBackoffMs": 30000,
+          "jitterStrategy": "positive",
+          "jitterMs": 0
+        }
+      },
+      "expected": {
+        "classification": "retryable",
+        "delayFloorMs": 12000,
+        "cooldownScope": "none",
+        "notes": "This fixture verifies the formula shape with a zero-based retryAttemptIndex. It does not ratify 3000ms as a universal SDK default."
+      }
+    },
+    {
+      "id": "transport_no_response_retryable",
+      "title": "No response or status 0 is retryable network failure",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-001", "SDK-HTTP-RETRY-002", "SDK-HTTP-RETRY-008", "SDK-HTTP-RETRY-014"],
+      "input": {
+        "delivery": { "kind": "transport_error", "status": 0, "headers": {}, "error": "no_response" },
+        "context": { "endpoint": "ingestion" },
+        "profile": { "clientBackoffMs": 1000 }
+      },
+      "expected": {
+        "classification": "retryable",
+        "reason": "client-network",
+        "delayFloorMs": 1000,
+        "cooldownScope": "none",
+        "queueAction": "requeue"
+      }
+    },
+    {
+      "id": "timeout_retryable",
+      "title": "Timeout is retryable client-timeout failure",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-001", "SDK-HTTP-RETRY-002", "SDK-HTTP-RETRY-008", "SDK-HTTP-RETRY-014"],
+      "input": {
+        "delivery": { "kind": "timeout", "headers": {}, "error": "request_timeout" },
+        "context": { "endpoint": "ingestion" },
+        "profile": { "clientBackoffMs": 1000 }
+      },
+      "expected": {
+        "classification": "retryable",
+        "reason": "client-timeout",
+        "delayFloorMs": 1000,
+        "cooldownScope": "none",
+        "queueAction": "requeue"
+      }
+    },
+    {
+      "id": "caller_cancellation_terminal",
+      "title": "Caller cancellation is terminal and not retried",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-001", "SDK-HTTP-RETRY-014"],
+      "input": {
+        "delivery": { "kind": "cancellation", "headers": {}, "error": "caller_cancelled" },
+        "context": { "endpoint": "ingestion" }
+      },
+      "expected": {
+        "classification": "terminal",
+        "reason": "caller-cancelled",
+        "terminalAction": "respect_cancellation",
+        "retryHeaders": "absent"
+      }
+    },
+    {
+      "id": "async_retry_delay_exceeds_elapsed_budget",
+      "title": "Awaited send does not start a retry beyond its elapsed-time budget",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-004", "SDK-HTTP-RETRY-005", "SDK-HTTP-RETRY-014", "SDK-HTTP-RETRY-018"],
+      "applicability": ["async-no-queue"],
+      "input": {
+        "delivery": { "kind": "response", "status": 429, "headers": { "Retry-After": "10" } },
+        "context": {
+          "endpoint": "ingestion",
+          "runtimeProfile": "async_no_queue",
+          "elapsedRetryTimeMs": 25000
+        },
+        "profile": {
+          "clientBackoffMs": 1000,
+          "maxElapsedRetryTimeMs": 30000
+        }
+      },
+      "expected": {
+        "classification": "retryable",
+        "reason": "server-429",
+        "retryAfterMs": 10000,
+        "delayFloorMs": 10000,
+        "cooldownScope": "none",
+        "waitScheduled": false,
+        "queueAction": "return_retry_exhausted_to_caller",
+        "notes": "The SDK must not shorten the server delay or start a retry that cannot fit within the remaining elapsed-time budget."
+      }
+    },
+    {
+      "id": "sync_retry_after_exceeds_blocking_cap",
+      "title": "Sync send returns retryable-later when Retry-After exceeds blocking cap",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-005", "SDK-HTTP-RETRY-014", "SDK-HTTP-RETRY-018"],
+      "applicability": ["sync-no-queue"],
+      "input": {
+        "delivery": { "kind": "response", "status": 429, "headers": { "Retry-After": "120" } },
+        "context": { "endpoint": "ingestion", "runtimeProfile": "sync_no_queue" },
+        "profile": { "clientBackoffMs": 1000, "maxBlockingRetryDelayMs": 30000, "maxElapsedRetryTimeMs": 30000 }
+      },
+      "expected": {
+        "classification": "retryable",
+        "reason": "server-429",
+        "retryAfterMs": 120000,
+        "delayFloorMs": 120000,
+        "cooldownScope": "none",
+        "queueAction": "return_retryable_later_to_caller",
+        "notes": "The SDK must not silently cap the wait and retry earlier than requested."
+      }
+    },
+    {
+      "id": "retry_preserves_message_id",
+      "title": "Retry preserves messageId for the same queued event",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-006", "SDK-HTTP-RETRY-014"],
+      "input": {
+        "delivery": { "kind": "state" },
+        "state": {
+          "firstAttemptPayload": { "messageId": "msg-1", "sentAt": "2026-06-08T10:00:00Z" },
+          "retryAttemptPayload": { "messageId": "msg-1", "sentAt": "2026-06-08T10:00:05Z" }
+        }
+      },
+      "expected": {
+        "classification": "success",
+        "notes": "messageId must match across attempts; sentAt policy is runtime-specific but must not drive retry metadata correctness."
+      }
+    },
+    {
+      "id": "retry_metadata_independent_from_payload_sent_at",
+      "title": "Retry timing comes from retry metadata, not payload sentAt mutation",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-007", "SDK-HTTP-RETRY-009", "SDK-HTTP-RETRY-014"],
+      "input": {
+        "delivery": { "kind": "state" },
+        "state": {
+          "retryMetadata": {
+            "attempt": 1,
+            "firstAttemptTimestampMs": 100000,
+            "lastAttemptTimestampMs": 100000,
+            "currentAttemptTimestampMs": 105000,
+            "reason": "server-500"
+          },
+          "payloadSentAtChanged": false
+        }
+      },
+      "expected": {
+        "classification": "success",
+        "retryHeaders": {
+          "Rsa-Retry-Attempt": "1",
+          "Rsa-Since-Last-Attempt": "5000",
+          "Rsa-Retry-Reason": "server-500"
+        }
+      }
+    },
+    {
+      "id": "first_attempt_has_no_retry_headers",
+      "title": "First attempt has no retry metadata headers",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-009", "SDK-HTTP-RETRY-014"],
+      "input": {
+        "delivery": { "kind": "state" },
+        "state": { "attempt": 0, "hasPreviousFailure": false }
+      },
+      "expected": {
+        "classification": "success",
+        "retryHeaders": "absent"
+      }
+    },
+    {
+      "id": "retry_attempt_has_retry_headers",
+      "title": "Retry attempt includes normalized retry metadata headers",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-008", "SDK-HTTP-RETRY-009", "SDK-HTTP-RETRY-014"],
+      "input": {
+        "delivery": { "kind": "state" },
+        "state": {
+          "attempt": 1,
+          "sinceLastAttemptMs": 5000,
+          "sinceFirstAttemptMs": 5000,
+          "reason": "server-429",
+          "recovered": false
+        }
+      },
+      "expected": {
+        "classification": "success",
+        "retryHeaders": {
+          "Rsa-Retry-Attempt": "1",
+          "Rsa-Since-Last-Attempt": "5000",
+          "Rsa-Since-First-Attempt": "5000",
+          "Rsa-Retry-Reason": "server-429"
+        }
+      }
+    },
+    {
+      "id": "queued_success_removes_batch",
+      "title": "Queued SDK removes or completes batch on success",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-010", "SDK-HTTP-RETRY-014"],
+      "applicability": ["queued-http-delivery-sdks"],
+      "input": {
+        "delivery": { "kind": "response", "status": 200, "headers": {} },
+        "state": { "batchInQueue": true, "attempt": 0 }
+      },
+      "expected": {
+        "classification": "success",
+        "queueAction": "remove_or_complete",
+        "retryHeaders": "absent"
+      }
+    },
+    {
+      "id": "queued_terminal_drops_or_pauses",
+      "title": "Queued SDK applies terminal action without retrying unchanged payload",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-010", "SDK-HTTP-RETRY-013", "SDK-HTTP-RETRY-014"],
+      "applicability": ["queued-http-delivery-sdks"],
+      "input": {
+        "delivery": { "kind": "response", "status": 401, "headers": {} },
+        "state": { "batchInQueue": true, "attempt": 0 }
+      },
+      "expected": {
+        "classification": "terminal",
+        "reason": "invalid-write-key",
+        "queueAction": "pause_or_stop_without_requeueing_unchanged_payload",
+        "retryHeaders": "absent"
+      }
+    },
+    {
+      "id": "queued_retryable_requeues",
+      "title": "Queued SDK requeues retryable failure with retry metadata",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-010", "SDK-HTTP-RETRY-014"],
+      "applicability": ["queued-http-delivery-sdks"],
+      "input": {
+        "delivery": { "kind": "response", "status": 500, "headers": {} },
+        "state": { "batchInQueue": true, "attempt": 0 },
+        "profile": { "clientBackoffMs": 1000 }
+      },
+      "expected": {
+        "classification": "retryable",
+        "reason": "server-500",
+        "delayFloorMs": 1000,
+        "queueAction": "requeue",
+        "retryHeaders": "present_on_next_attempt"
+      }
+    },
+    {
+      "id": "queued_cooldown_deferral_does_not_increment_attempt",
+      "title": "Queued cooldown deferral does not increment attempt without HTTP request",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-010", "SDK-HTTP-RETRY-011", "SDK-HTTP-RETRY-014"],
+      "applicability": ["queued-http-delivery-sdks"],
+      "input": {
+        "delivery": { "kind": "state" },
+        "state": {
+          "cooldownActive": true,
+          "attemptBeforeDeferral": 2,
+          "httpRequestMade": false
+        }
+      },
+      "expected": {
+        "classification": "deferred",
+        "cooldownScope": "source_write_key",
+        "queueAction": "defer_without_incrementing_attempt",
+        "retryHeaders": "absent"
+      }
+    },
+    {
+      "id": "queued_cooldown_ttl_continues_event_age",
+      "title": "Queued cooldown deferral preserves attempts while event age advances",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-011", "SDK-HTTP-RETRY-014", "SDK-HTTP-RETRY-018"],
+      "applicability": ["queued-http-delivery-sdks"],
+      "input": {
+        "delivery": { "kind": "state" },
+        "state": {
+          "cooldownActive": true,
+          "attemptBeforeDeferral": 2,
+          "eventAgeBeforeMs": 600000,
+          "elapsedDuringCooldownMs": 120000,
+          "httpRequestMade": false
+        }
+      },
+      "expected": {
+        "classification": "deferred",
+        "cooldownScope": "source_write_key",
+        "queueAction": "defer_without_incrementing_attempt",
+        "attemptAfterDeferral": 2,
+        "eventAgeAfterMs": 720000,
+        "retryHeaders": "absent",
+        "notes": "Cooldown pauses delivery attempts, not retention or TTL aging."
+      }
+    },
+    {
+      "id": "non_durable_restart_resets_retry_state",
+      "title": "Non-durable queue restart may reset retry state",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-014", "SDK-HTTP-RETRY-018"],
+      "applicability": ["non-durable-queue"],
+      "input": {
+        "delivery": { "kind": "state" },
+        "context": { "runtimeProfile": "server_async_in_memory" },
+        "state": {
+          "processRestarted": true,
+          "persistedRetryMetadata": false,
+          "attemptBeforeRestart": 3,
+          "elapsedRetryTimeBeforeRestartMs": 45000
+        }
+      },
+      "expected": {
+        "classification": "deferred",
+        "queueAction": "restart_state_reset_allowed",
+        "attemptAfterRestart": 0,
+        "notes": "A non-durable queue may lose retry state on restart, but terminal and exhausted-budget outcomes should remain observable while the process is alive."
+      }
+    },
+    {
+      "id": "retry_configuration_values_are_bounded",
+      "title": "Exposed retry configuration is validated against SDK-owned bounds",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-014", "SDK-HTTP-RETRY-019"],
+      "applicability": ["sdk-with-retry-configuration"],
+      "input": {
+        "delivery": { "kind": "state" },
+        "profile": {
+          "userRetryConfig": {
+            "maxAttempts": 1000000,
+            "baseDelayMs": 0,
+            "jitterRatio": -0.5,
+            "respectRetryAfter": false
+          }
+        }
+      },
+      "expected": {
+        "classification": "deferred",
+        "queueAction": "reject_clamp_or_default_invalid_config",
+        "notes": "User configuration must not bypass mandatory safety behavior such as Retry-After floors, terminal classification, stable event identity, or cooldown attempt accounting."
+      }
+    },
+    {
+      "id": "native_cooloff_does_not_replace_429_cooldown",
+      "title": "Native cool-off remains separate from server-directed cooldown",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-012", "SDK-HTTP-RETRY-014"],
+      "applicability": ["mobile-durable-queue", "native-durable-queue"],
+      "input": {
+        "delivery": { "kind": "state" },
+        "state": {
+          "nativeCoolOffActive": true,
+          "lastFailureReason": "server-429",
+          "serverDirectedCooldownUntilMs": 120000
+        }
+      },
+      "expected": {
+        "classification": "deferred",
+        "cooldownScope": "source_write_key",
+        "queueAction": "respect_server_directed_cooldown_separately"
+      }
+    },
+    {
+      "id": "integration_429_retry_after_then_200",
+      "title": "Fake dataplane 429 Retry-After then 200 waits before retry",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-003", "SDK-HTTP-RETRY-004", "SDK-HTTP-RETRY-015"],
+      "input": {
+        "delivery": { "kind": "response", "status": 429, "headers": { "Retry-After": "2" } },
+        "context": { "fakeDataplaneSequence": [429, 200], "endpoint": "ingestion" }
+      },
+      "expected": {
+        "classification": "success",
+        "delayFloorMs": 2000,
+        "retryHeaders": "present_on_second_attempt",
+        "notes": "The second HTTP request must occur no earlier than 2 seconds after the 429 response."
+      }
+    },
+    {
+      "id": "integration_terminal_4xx_no_retry",
+      "title": "Fake dataplane terminal 4xx does not retry",
+      "minimum": true,
+      "requirements": ["SDK-HTTP-RETRY-002", "SDK-HTTP-RETRY-015"],
+      "input": {
+        "delivery": { "kind": "response", "status": 400, "headers": {} },
+        "context": { "fakeDataplaneSequence": [400], "endpoint": "ingestion" }
+      },
+      "expected": {
+        "classification": "terminal",
+        "reason": "bad-request",
+        "retryHeaders": "absent",
+        "notes": "The fake dataplane should observe exactly one HTTP request."
+      }
+    },
+    {
+      "id": "optional_http_408_retryable",
+      "title": "Optional hardening: HTTP 408 may be retryable",
+      "minimum": false,
+      "requirements": ["SDK-HTTP-RETRY-016"],
+      "input": {
+        "delivery": { "kind": "response", "status": 408, "headers": {} },
+        "context": { "endpoint": "ingestion" }
+      },
+      "expected": {
+        "classification": "retryable",
+        "reason": "server-408",
+        "notes": "Optional when the SDK can distinguish the status without meaningful complexity."
+      }
+    },
+    {
+      "id": "optional_http_501_retryable_bounded",
+      "title": "Optional hardening: HTTP 501 is retryable with bounded backoff",
+      "minimum": false,
+      "requirements": ["SDK-HTTP-RETRY-016"],
+      "input": {
+        "delivery": { "kind": "response", "status": 501, "headers": {} },
+        "context": { "endpoint": "ingestion" }
+      },
+      "expected": {
+        "classification": "retryable",
+        "reason": "server-501",
+        "delayFloorMs": 1000,
+        "cooldownScope": "none",
+        "queueAction": "requeue",
+        "notes": "SDKs may also surface protocol-incompatible diagnostics when distinguishable."
+      }
+    },
+    {
+      "id": "optional_http_511_terminal_network_auth",
+      "title": "Optional hardening: HTTP 511 is terminal network auth when distinguishable",
+      "minimum": false,
+      "requirements": ["SDK-HTTP-RETRY-016"],
+      "input": {
+        "delivery": { "kind": "response", "status": 511, "headers": {} },
+        "context": { "endpoint": "ingestion" }
+      },
+      "expected": {
+        "classification": "terminal",
+        "reason": "network-auth",
+        "terminalAction": "surface_network_authentication_required"
+      }
+    }
+  ]
+}
