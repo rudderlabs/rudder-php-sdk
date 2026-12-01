@@ -2,6 +2,7 @@
 <ruleset name="PHP_CodeSniffer">
   <description>The coding standard for analytics-php project.</description>
   <config name="installed_paths" value="vendor/slevomat/coding-standard/SlevomatCodingStandard"/>
+  <config name="php_version" value="80200"/>
   <file>./lib/</file>
   <file>./test/</file>
 

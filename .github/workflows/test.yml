@@ -3,9 +3,8 @@ name: 'Unit Tests, Coverage & Sonar'
 on:
   workflow_dispatch:
   push:
-    branches: ['master', 'develop']
+    branches: ['master', 'develop', 'v3.0.0']
   pull_request:
-    branches: ['master', 'develop']
     types: ['opened', 'reopened', 'synchronize']
 
 permissions:
@@ -13,9 +12,13 @@ permissions:
 
 jobs:
   build:
-    name: 'Unit Tests, Coverage & Sonar'
+    name: 'Unit Tests, Coverage & Sonar (PHP ${{ matrix.php-version }})'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        php-version: ['8.2', '8.3', '8.4', '8.5']
     permissions:
       contents: read
 
@@ -32,6 +35,7 @@ jobs:
           persist-credentials: false
 
       - name: Check release workflow contract
+        if: matrix.php-version == '8.2'
         run: |
           python3 -m venv "$RUNNER_TEMP/release-workflow-tests"
           "$RUNNER_TEMP/release-workflow-tests/bin/pip" install 'PyYAML==6.0.3'
@@ -40,7 +44,7 @@ jobs:
       - name: Setup PHP with tools
         uses: shivammathur/setup-php@bf6b4fbd49ca58e4608c9c89fba0b8d90bd2a39f # 2.35.5
         with:
-          php-version: '8.2'
+          php-version: ${{ matrix.php-version }}
           tools: composer, pecl, phpcs
           coverage: pcov
 
@@ -53,7 +57,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ steps.composer-cache.outputs.dir }}
-          key: ${{ runner.os }}-composer-${{ hashFiles('**/composer.lock') }}
+          key: ${{ runner.os }}-composer-${{ matrix.php-version }}-${{ hashFiles('**/composer.lock') }}
           restore-keys: ${{ runner.os }}-composer-
 
       - name: Install dependencies
@@ -80,14 +84,20 @@ jobs:
         run: |
           composer validate
 
+      - name: Audit locked dependencies
+        if: matrix.php-version == '8.2'
+        run: |
+          composer audit --locked
+
       - name: Upload reports
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: Reports
+          name: Reports-php-${{ matrix.php-version }}
           path: |
-            build/logs    
+            build/logs
 
       - name: SonarQube Scan
+        if: matrix.php-version == '8.2'
         uses: SonarSource/sonarqube-scan-action@299e4b793aaa83bf2aba7c9c14bedbb485688ec4 # v7.1.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
