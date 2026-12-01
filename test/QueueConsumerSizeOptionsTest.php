@@ -322,9 +322,6 @@ class QueueConsumerSizeOptionsTest extends TestCase
     private function readProtectedInt(QueueConsumer $consumer, string $property): int
     {
         $reflection = new ReflectionProperty(QueueConsumer::class, $property);
-        if (PHP_VERSION_ID < 80100) {
-            $reflection->setAccessible(true);
-        }
 
         return (int)$reflection->getValue($consumer);
     }
