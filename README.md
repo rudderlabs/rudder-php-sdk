@@ -18,68 +18,112 @@ More information on RudderStack can be found [here](https://github.com/rudderlab
 
 ## Getting Started with PHP SDK
 
-Install `rudder-php-sdk` using `composer`
-```
-git clone https://github.com/rudderlabs/rudder-php-sdk /my/app/folders/
+### Requirements
+
+- PHP `>= 8.2` (`ext-json` required)
+- Recommended extensions: `ext-curl` (for `lib_curl`), `ext-zlib` (for gzip request compression)
+
+### Installation
+
+Install `rudder-php-sdk` using [Composer](https://getcomposer.org/):
+
+```sh
+composer require rudderstack/rudder-php-sdk
 ```
 
-## Initialize the ```Client```
+For upgrading from v2.x, see [MIGRATION.md](./MIGRATION.md).
 
-```
+## Initialize the Client
+
+```php
+<?php
+
+declare(strict_types=1);
+
+require_once __DIR__ . '/vendor/autoload.php';
+
 use Rudder\Rudder;
 
-require_once realpath(__DIR__ . '/vendor/autoload.php');
-
-Rudder::init(WRITE_KEY, array(
-  "data_plane_url" => DATA_PLANE_URL,
-  "consumer"       => "lib_curl",
-  "debug"          => true,
-  "max_queue_size" => 10000,
-  "flush_at"     => 100
-));
+Rudder::init('YOUR_WRITE_KEY', [
+    'data_plane_url' => 'https://your-dataplane-url.example',
+    'consumer'       => 'lib_curl',
+    'debug'          => false,
+    'max_queue_size' => 10000,
+    'flush_at'       => 100,
+]);
 ```
+
+Or instantiate multiple clients independently with `new Rudder\Client(...)`.
 
 ## SDK Initialization options
 
-Below parameters are optional and can be passed during SDK initialization.
+All options below are optional and can be passed in `$options` to `Rudder::init()` or `new Client()`:
 
-| Name                    | Type     | Default value                   | Description                                                                                                                                                                                                                                                 |
-|:------------------------|:---------|:--------------------------------|:------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `consumer`              | String   | `lib_curl`                      | To explicitly mark which consumer to use.                                                                                                                                                                                                                   |
-| `data_plane_url`        | String   | `hosted.rudderlabs.com`         | The data plane URL.                                                                                                                                                                                                                                         |
-| `debug`                 | Boolean  | `false`                         | Whether to log messages and wait for a response. Makes any queuing consumers non-async, defaults to false. This will make the library block until a response has been received from the API, so it is not recommended for production use.                   |
-| `ssl`                   | Boolean  | `true`                          | Whether to use SSL for the connection.                                                                                                                                                                                                                      |
-| `tls`                   | String   | `false`                         | Whether to use TLS instead of SSL for the socket connection.                                                                                                                                                                                                |
-| `error_handler`         | Function | `function ($code, $message) {}` | A handler which will be called on errors to aid in debugging. A function to handle errors, particularly useful for debugging. Note that if debug mode is not specified, then the error_handler will only be called on connection level errors and timeouts. |
-| `max_queue_size`        | Number   | `10000`                         | The max number of items in the queue            .                                                                                                                                                                                                           |
-| `flush_at`              | Number   | `100`                           | How many items to send in a single curl request        .                                                                                                                                                                                                    |
-| `timeout`               | Number   | `0.5`                           | The number of seconds to wait for the socket request to time out    .                                                                                                                                                                                       |
-| `filename`              | String   | `/tmp/analytics.log`            | The location to write the log file when file consumer is selected.                                                                                                                                                                                          |
-| `compress_request`      | Boolean  | `true`                          | Whether to use gzipped request payloads. This is supported for server versions 1.4.0 and above.                                                                                                                                                             |
-| `flush_inteval`         | Number   | `10000`                         | Frequency in milliseconds to send data using flush method execution.                                                                                                                                                                                        |
-| `curl_timeout`          | Number   | `0 (infinite)`                  | Set timeout for the curl connections.                                                                                                                                                                                                                       |
-| `curl_connecttimeout`   | Number   | `300`                           | Set connect timeout for the curl connections.                                                                                                                                                                                                               |
-| `max_retries`           | Number   | `3`                             | Number of retries after the initial request for transient failures.                                                                                                                                                                                         |
-| `retry_base_delay`      | Number   | `100`                           | Base retry delay in milliseconds.                                                                                                                                                                                                                           |
-| `max_retry_delay`       | Number   | `30000`                         | Maximum retry backoff delay in milliseconds.                                                                                                                                                                                                                |
-| `retry_jitter_ratio`    | Number   | `0.2`                           | Jitter ratio added to retry delays.                                                                                                                                                                                                                         |
-| `max_item_size_bytes`   | Number   | `32000`                         | Set maximum message item size in bytes (items must also fit within the 512000-byte batch limit).                                                                                                                                                            |
-| `max_queue_size_bytes`  | Number   | `33554432`                      | Set maximum queue size in bytes.                                                                                                                                                                                                                            |
-| `filepermissions`       | Number   | `0644`                          | Set the file permissions for file consumer.                                                                                                                                                                                                                 |
+| Name | Type | Default value | Description |
+|:-----|:-----|:--------------|:------------|
+| `consumer` | `string` | `lib_curl` | Delivery consumer (`lib_curl`, `socket`, `file`, or deprecated `fork_curl`). |
+| `data_plane_url` | `string` | `hosted.rudderlabs.com` | Data Plane host or URL (`http://` / `https://` prefix optional when `ssl` is set). |
+| `debug` | `bool` | `false` | Enables error logging and flushes immediately on each call instead of waiting for `flush_at`. |
+| `ssl` | `bool` | `true` | Use HTTPS/SSL for HTTP delivery. |
+| `tls` | `bool\|string` | `''` | For `socket`, connect with `tls://` instead of `ssl://`. |
+| `error_handler` | `callable` | `null` | Error callback `function (int $code, string $message): void` invoked on terminal, exhausted, or transport failures. |
+| `max_queue_size` | `int` | `10000` | Maximum number of events held in the in-memory queue. |
+| `max_queue_size_bytes` | `int` | `33554432` | Maximum queued byte budget (32 MiB). |
+| `max_item_size_bytes` | `int` | `32000` | Maximum serialized byte size of a single event (events must also fit inside the 512000-byte batch limit). |
+| `flush_at` | `int` | `100` | Maximum number of events sent per batch request. |
+| `flush_interval` | `int` | `10000` | Sleep duration in milliseconds between queued batches during `flush()` (minimum `1000`). |
+| `compress_request` | `bool` | `true` | Gzip-compress batch request payloads (requires `ext-zlib`; supported on Data Plane 1.4.0+). |
+| `timeout` | `int\|float` | `5` | Socket timeout in seconds for the `socket` consumer (bounded by remaining `max_elapsed_retry_time`). |
+| `curl_timeout` | `int` | `0` | Transfer timeout in seconds for `lib_curl` (`0` bounds each attempt by remaining `max_elapsed_retry_time`). |
+| `curl_connecttimeout` | `int` | `300` | Connect timeout in seconds for `lib_curl` (bounded by remaining `max_elapsed_retry_time`). |
+| `filename` | `string` | `sys_get_temp_dir() . '/analytics.log'` | Log file path used by the `file` consumer. |
+| `filepermissions` | `int` | `0644` | File mode applied when creating/opening the `file` consumer output file. |
+| `max_retries` | `int` | `3` | Maximum retry attempts after the initial request (clamped to `0`–`10`). |
+| `max_elapsed_retry_time` | `int` | `30000` | Total wall-clock elapsed budget in milliseconds per delivery lifecycle (clamped to `100`–`300000`). |
+| `retry_base_delay` | `int` | `100` | Initial exponential backoff delay in milliseconds (clamped to `10`–`30000`). |
+| `max_retry_delay` | `int` | `30000` | Maximum exponential backoff delay in milliseconds (clamped to `retry_base_delay`–`300000`). |
+| `retry_jitter_ratio` | `float` | `0.2` | Additive positive jitter ratio above the computed delay floor (clamped to `0.0`–`1.0`). |
+| `max_blocking_retry_delay` | `int` | `5000` | Maximum blocking sleep per `flush()` call in milliseconds before deferring remaining waits (clamped to `100`–`300000`). |
+| `rate_limit_fallback_delay` | `int` | `1000` | Minimum delay floor in milliseconds for HTTP `429` responses without a valid integer `Retry-After` header (clamped to `0`–`300000`). |
 
-The `lib_curl` and `socket` consumers retry HTTP `429` and `5xx` responses, then return `false` after the retry budget is exhausted. The `fork_curl` consumer is fire-and-forget when `debug` is disabled, so it passes retry flags to the background curl process but cannot synchronously report final delivery failure.
+> **Removed in v3.0.0:** `respect_retry_after` and `maximum_backoff_duration` were removed. Passing them logs a warning; `Retry-After` delay-seconds headers are always honored, and `max_retry_delay` caps exponential backoff.
 
+## Delivery, Retry Behavior, and Consumers
+
+- **HTTP Classification**:
+  - `2xx`: Delivery succeeds.
+  - `3xx`, `400`, `401`, `403`, `404`, `415`, `422`, and single-event `413`: Terminal — not retried.
+  - Multi-event `413`: Splits the batch in half recursively without adding retry headers and drops single oversized items.
+  - `429`: Retried within budget while honoring non-negative integer `Retry-After` (delay-seconds only; HTTP-date headers fall back to `rate_limit_fallback_delay` / backoff). Triggers an in-process cooldown scoped by `writeKey` and `data_plane_url`.
+  - Unknown `4xx`, `5xx`, and network/timeout errors: Bounded retries with exponential backoff and positive jitter (`>= floor`).
+  - Once status line and headers are received, classification completes even if the response body stream truncates early.
+- **Retry Headers & Identity**: Retries preserve existing event `messageId` values and emit `Rsa-Retry-Attempt`, `Rsa-Since-Last-Attempt`, `Rsa-Since-First-Attempt`, and `Rsa-Retry-Reason` on retry attempts only.
+- **Consumers**: `lib_curl` (default) and `socket` implement the full retry and outcome specification synchronously within `flush()`. `file` writes batches locally. `fork_curl` is `@deprecated` in 3.0.0 because detached shell `curl` execution cannot satisfy full retry, cooldown, or `413` splitting semantics.
 
 ## Send Events
 
-```
-Rudder::track(array(
-  "userId" => "f4ca124298",
-  "event" => "Signed Up",
-  "properties" => array(
-    "plan" => "Enterprise"
-  )
-));
+```php
+<?php
+
+use Rudder\DeliveryOutcomeKind;
+use Rudder\Rudder;
+
+$accepted = Rudder::track([
+    'userId'     => 'f4ca124298',
+    'event'      => 'Signed Up',
+    'messageId'  => 'signup-001', // Preserved unchanged across retries
+    'properties' => [
+        'plan' => 'Enterprise',
+    ],
+]);
+
+$flushed = Rudder::flush();
+$outcome = Rudder::getLastDeliveryOutcome();
+
+if ($outcome !== null && $outcome->kind !== DeliveryOutcomeKind::Success) {
+    // Inspect $outcome->kind, $outcome->reason, $outcome->statusCode,
+    // $outcome->attempts, $outcome->elapsedMs, $outcome->retryAfterMs, $outcome->nextDelayMs
+}
 ```
 
 ## Acknowledgements
