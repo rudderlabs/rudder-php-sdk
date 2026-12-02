@@ -559,6 +559,122 @@ class ConsumerRetryTest extends TestCase
         self::assertSame('right-3', $consumerOrder->recordedRequests[4]['messages'][0]['messageId']);
     }
 
+    public function testFlushExpiresAttempted429DeferredBatchesBeforeScopeCooldownWhilePreservingFreshCooldown(): void
+    {
+        // Case 1: 200ms budget + 429 Retry-After: 1 -> flush() at 250ms expires with RetryExhausted (attempts=1),
+        // NOT RateLimited with attempts=0; fresh event afterward still honors the active 429 scope cooldown.
+        $errors250 = [];
+        $consumer250 = new RetryTestConsumer('cooldown-expire-250', [
+            'data_plane_url' => 'http://cooldown-expire-250.local',
+            'ssl' => false,
+            'flush_at' => 1,
+            'max_elapsed_retry_time' => 200,
+            'max_blocking_retry_delay' => 500,
+            'retry_jitter_ratio' => 0,
+            'error_handler' => static function (int $code, string $message) use (&$errors250): void {
+                $errors250[] = [$code, $message];
+            },
+        ]);
+        $consumer250->enqueueTransportStep(
+            TransportResult::httpResponse(429, ['Retry-After' => '1'], 'Rate limited', 'Too Many Requests')
+        );
+        $consumer250->enqueueTransportStep(TransportResult::httpResponse(200, [], 'OK', 'OK'));
+
+        self::assertFalse($consumer250->track([
+            'userId' => 'u1',
+            'event' => 'Attempted 429',
+            'messageId' => 'msg-429-250',
+        ]));
+        self::assertSame(DeliveryOutcomeKind::RateLimited, $consumer250->getLastDeliveryOutcome()?->kind);
+        self::assertSame([], $errors250);
+
+        $consumer250->setVirtualTimeMs(250);
+        self::assertFalse($consumer250->flush());
+        $outcome250 = $consumer250->getLastDeliveryOutcome();
+        self::assertNotNull($outcome250);
+        self::assertSame(DeliveryOutcomeKind::RetryExhausted, $outcome250->kind);
+        self::assertSame('server-429', $outcome250->reason);
+        self::assertSame(429, $outcome250->statusCode);
+        self::assertSame(1, $outcome250->attempts);
+        self::assertSame(250, $outcome250->elapsedMs);
+        self::assertSame([], $consumer250->recordedSleepsUs);
+        self::assertSame([[429, 'Rate limited']], $errors250);
+
+        // Fresh event at 300ms still respects the 429 cooldown without issuing a request.
+        $consumer250->setVirtualTimeMs(300);
+        self::assertFalse($consumer250->track([
+            'userId' => 'u2',
+            'event' => 'Fresh Event During Cooldown',
+            'messageId' => 'msg-fresh-300',
+        ]));
+        self::assertCount(1, $consumer250->recordedRequests);
+        self::assertSame(DeliveryOutcomeKind::RateLimited, $consumer250->getLastDeliveryOutcome()?->kind);
+        self::assertSame(0, $consumer250->getLastDeliveryOutcome()?->attempts);
+
+        // Case 2: 200ms budget + 429 Retry-After: 1 -> flush() at 950ms expires immediately with 0ms sleep.
+        QueueConsumer::resetCooldowns();
+        $consumer950 = new RetryTestConsumer('cooldown-expire-950', [
+            'data_plane_url' => 'http://cooldown-expire-950.local',
+            'ssl' => false,
+            'flush_at' => 1,
+            'max_elapsed_retry_time' => 200,
+            'max_blocking_retry_delay' => 100,
+            'retry_jitter_ratio' => 0,
+        ]);
+        $consumer950->enqueueTransportStep(
+            TransportResult::httpResponse(429, ['Retry-After' => '1'], 'Rate limited', 'Too Many Requests')
+        );
+
+        self::assertFalse($consumer950->track([
+            'userId' => 'u1',
+            'event' => 'Attempted 429 At 950',
+            'messageId' => 'msg-429-950',
+        ]));
+
+        $consumer950->setVirtualTimeMs(950);
+        self::assertFalse($consumer950->flush());
+        self::assertSame([], $consumer950->recordedSleepsUs);
+        self::assertCount(1, $consumer950->recordedRequests);
+        self::assertSame(DeliveryOutcomeKind::RetryExhausted, $consumer950->getLastDeliveryOutcome()?->kind);
+        self::assertSame(1, $consumer950->getLastDeliveryOutcome()?->attempts);
+
+        // Case 3: Mixed queue -> attempted deferred batch expires at 250ms while fresh queued event stays held
+        // by cooldown until 950ms, when flush() waits the remaining 50ms and delivers the fresh event.
+        QueueConsumer::resetCooldowns();
+        $consumerMixed = new RetryTestConsumer('cooldown-mixed', [
+            'data_plane_url' => 'http://cooldown-mixed.local',
+            'ssl' => false,
+            'flush_at' => 2,
+            'max_elapsed_retry_time' => 200,
+            'max_blocking_retry_delay' => 100,
+            'retry_jitter_ratio' => 0,
+        ]);
+        $consumerMixed->enqueueTransportStep(
+            TransportResult::httpResponse(429, ['Retry-After' => '1'], 'Rate limited', 'Too Many Requests')
+        );
+        $consumerMixed->enqueueTransportStep(TransportResult::httpResponse(200, [], 'OK', 'OK'));
+
+        self::assertTrue($consumerMixed->track(['userId' => 'u1', 'event' => 'E1', 'messageId' => 'mix-1']));
+        self::assertFalse($consumerMixed->track(['userId' => 'u2', 'event' => 'E2', 'messageId' => 'mix-2']));
+        self::assertCount(1, $consumerMixed->recordedRequests);
+
+        // Enqueue 1 fresh event (below flush_at=2 so it sits in $queue), then flush at 250ms.
+        $consumerMixed->setVirtualTimeMs(250);
+        self::assertTrue($consumerMixed->track(['userId' => 'u3', 'event' => 'Fresh', 'messageId' => 'mix-fresh']));
+        self::assertFalse($consumerMixed->flush());
+        self::assertSame(DeliveryOutcomeKind::RetryExhausted, $consumerMixed->getLastDeliveryOutcome()?->kind);
+        self::assertSame(1, $consumerMixed->getLastDeliveryOutcome()?->attempts);
+        self::assertCount(1, $consumerMixed->recordedRequests);
+        self::assertSame([], $consumerMixed->recordedSleepsUs);
+
+        // At 950ms, only the fresh event remains; flush() sleeps 50ms to finish cooldown and delivers it.
+        $consumerMixed->setVirtualTimeMs(950);
+        self::assertTrue($consumerMixed->flush());
+        self::assertSame([50000], $consumerMixed->recordedSleepsUs);
+        self::assertCount(2, $consumerMixed->recordedRequests);
+        self::assertSame('mix-fresh', $consumerMixed->recordedRequests[1]['messages'][0]['messageId']);
+    }
+
     /**
      * @template T
      * @param callable():T $callback

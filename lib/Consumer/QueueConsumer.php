@@ -209,7 +209,17 @@ abstract class QueueConsumer extends Consumer
             return true;
         }
 
+        $noExpiredDeferred = $this->expireAttemptedDeferredBatches();
+        $expiredOutcome = $noExpiredDeferred ? null : $this->lastDeliveryOutcome;
+
+        if ($this->deferredBatches === [] && $this->queue === []) {
+            return $noExpiredDeferred;
+        }
+
         if (!$this->waitOrDeferScopeCooldown()) {
+            if (!$noExpiredDeferred && $expiredOutcome !== null) {
+                $this->lastDeliveryOutcome = $expiredOutcome;
+            }
             if ($this->isShuttingDown) {
                 $this->deferredBatches = [];
             }
@@ -249,7 +259,11 @@ abstract class QueueConsumer extends Consumer
             }
         }
 
-        return $success;
+        if (!$noExpiredDeferred && $success && $expiredOutcome !== null) {
+            $this->lastDeliveryOutcome = $expiredOutcome;
+        }
+
+        return $noExpiredDeferred && $success;
     }
 
     /**
@@ -906,6 +920,42 @@ abstract class QueueConsumer extends Consumer
         }
 
         return $leftOk && $rightOk;
+    }
+
+    /**
+     * Expire any already-attempted deferred batches whose deadline has passed or cannot fit the active wait.
+     */
+    private function expireAttemptedDeferredBatches(): bool
+    {
+        if ($this->deferredBatches === []) {
+            return true;
+        }
+
+        $nowMs = $this->monotonicTimeMs();
+        $cooldownUntil = self::$cooldownRegistry[$this->scopeKey()] ?? 0;
+        $remainingBatches = [];
+        $allValid = true;
+
+        foreach ($this->deferredBatches as $batch) {
+            if ($batch->attempt > 0 && $batch->deadlineMs !== null) {
+                $effectiveRetryAtMs = max($batch->nextRetryAtMs, $cooldownUntil);
+                $remainingWaitMs = max(0, $effectiveRetryAtMs - $nowMs);
+                $cannotFitBlockingWait = $remainingWaitMs <= $this->retryConfig->maxBlockingRetryDelay
+                    && $effectiveRetryAtMs >= $batch->deadlineMs;
+
+                if ($nowMs >= $batch->deadlineMs || $cannotFitBlockingWait) {
+                    $this->finishExhaustedFromState($batch, $nowMs);
+                    $allValid = false;
+                    continue;
+                }
+            }
+
+            $remainingBatches[] = $batch;
+        }
+
+        $this->deferredBatches = $remainingBatches;
+
+        return $allValid;
     }
 
     private function waitOrDeferScopeCooldown(): bool
