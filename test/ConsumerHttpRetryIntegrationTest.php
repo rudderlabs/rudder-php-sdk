@@ -499,6 +499,85 @@ class ConsumerHttpRetryIntegrationTest extends TestCase
     }
 
     /**
+     * @dataProvider consumerProvider
+     */
+    public function testDribbledHeadersExceedingBudgetFailAndStalledBodyAfterHeadersPreservesStatus(
+        string $consumerType
+    ): void {
+        $dribbleUrl = $this->startFakeServer([
+            [
+                'status' => 200,
+                'reason' => 'OK',
+                'headers' => [
+                    'X-Step-One' => '1',
+                    'X-Step-Two' => '2',
+                    'X-Step-Three' => '3',
+                ],
+                'headerLineDelayMs' => 40,
+                'body' => 'OK',
+                'closeAfterResponse' => true,
+            ],
+        ]);
+
+        // 5 delayed header lines * 40ms = ~200ms before headers finish, exceeding the 100ms budget.
+        $clientSlowHeaders = new Client('wk-dribble-' . $consumerType, [
+            'consumer' => $consumerType,
+            'data_plane_url' => $dribbleUrl,
+            'ssl' => false,
+            'compress_request' => false,
+            'flush_at' => 1,
+            'max_retries' => 0,
+            'max_elapsed_retry_time' => 100,
+        ]);
+
+        self::assertFalse($clientSlowHeaders->track([
+            'userId' => 'u-dribble',
+            'event' => 'Dribbled Headers Event',
+            'messageId' => 'msg-dribble-' . $consumerType,
+        ]));
+        $slowOutcome = $clientSlowHeaders->getLastDeliveryOutcome();
+        self::assertNotNull($slowOutcome);
+        self::assertSame(DeliveryOutcomeKind::RetryExhausted, $slowOutcome->kind);
+        self::assertSame('client-timeout', $slowOutcome->reason);
+        self::assertSame(1, $slowOutcome->attempts);
+
+        // Fresh server instance so single-threaded server.php is not still sleeping from step 1.
+        $stalledBodyUrl = $this->startFakeServer([
+            [
+                'status' => 200,
+                'reason' => 'OK',
+                'headers' => ['X-Complete' => 'yes'],
+                'body' => 'partial',
+                'truncatedContentLength' => 200,
+                'bodyStallMs' => 250,
+                'closeAfterResponse' => true,
+            ],
+        ]);
+
+        // Once 200 status + headers complete promptly, a body stall past the 100ms deadline keeps 200 Success.
+        $clientStalledBody = new Client('wk-body-stall-' . $consumerType, [
+            'consumer' => $consumerType,
+            'data_plane_url' => $stalledBodyUrl,
+            'ssl' => false,
+            'compress_request' => false,
+            'flush_at' => 1,
+            'max_retries' => 0,
+            'max_elapsed_retry_time' => 100,
+        ]);
+
+        $startBody = microtime(true);
+        self::assertTrue($clientStalledBody->track([
+            'userId' => 'u-body-stall',
+            'event' => 'Stalled Body After Headers Event',
+            'messageId' => 'msg-body-stall-' . $consumerType,
+        ]));
+        $elapsedBody = microtime(true) - $startBody;
+        self::assertLessThan(0.22, $elapsedBody);
+        self::assertSame(DeliveryOutcomeKind::Success, $clientStalledBody->getLastDeliveryOutcome()?->kind);
+        self::assertSame(200, $clientStalledBody->getLastDeliveryOutcome()?->statusCode);
+    }
+
+    /**
      * @param array<string,mixed> $options
      * @return LibCurl|Socket
      */
@@ -650,6 +729,9 @@ while (!file_exists($dir . '/stop')) {
             usleep(20000);
             break;
         }
+        if (!empty($step['closeBeforeHeaders'])) {
+            break;
+        }
         $delayMs = (int)($step['delayMs'] ?? 0);
         if ($delayMs > 0) {
             usleep($delayMs * 1000);
@@ -660,17 +742,35 @@ while (!file_exists($dir . '/stop')) {
         $announcedLen = $step['truncatedContentLength'] ?? strlen($respBody);
         $closeAfter = (bool)($step['closeAfterResponse'] ?? false)
             || strtolower($headers['connection'] ?? '') === 'close';
-        $raw = "HTTP/1.1 {$status} {$reason}\r\n";
+        $headerLineDelayMs = (int)($step['headerLineDelayMs'] ?? 0);
+        $bodyStallMs = (int)($step['bodyStallMs'] ?? 0);
+        $headerLines = ["HTTP/1.1 {$status} {$reason}\r\n"];
         foreach (($step['headers'] ?? []) as $hn => $hv) {
-            $raw .= "{$hn}: {$hv}\r\n";
+            $headerLines[] = "{$hn}: {$hv}\r\n";
         }
-        $raw .= "Content-Length: {$announcedLen}\r\n";
+        $headerLines[] = "Content-Length: {$announcedLen}\r\n";
         if ($closeAfter) {
-            $raw .= "Connection: close\r\n";
+            $headerLines[] = "Connection: close\r\n";
         }
-        $raw .= "\r\n" . $respBody;
-        @fwrite($conn, $raw);
-        @fflush($conn);
+        $headerLines[] = "\r\n";
+        if ($headerLineDelayMs > 0) {
+            foreach ($headerLines as $idx => $hLine) {
+                if ($idx > 0) {
+                    usleep($headerLineDelayMs * 1000);
+                }
+                @fwrite($conn, $hLine);
+                @fflush($conn);
+            }
+            @fwrite($conn, $respBody);
+            @fflush($conn);
+        } else {
+            $raw = implode('', $headerLines) . $respBody;
+            @fwrite($conn, $raw);
+            @fflush($conn);
+        }
+        if ($bodyStallMs > 0) {
+            usleep($bodyStallMs * 1000);
+        }
         if ($closeAfter) {
             break;
         }

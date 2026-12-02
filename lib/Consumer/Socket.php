@@ -10,6 +10,13 @@ class Socket extends QueueConsumer
 {
     protected string $type = 'Socket';
     private int $currentAttemptTimeoutMs = 0;
+    private int $attemptBudgetUs = 0;
+
+    /**
+     * @var array{0:int,1:int}|null
+     */
+    private ?array $attemptOriginHrtime = null;
+
     private bool $forceFreshSocket = false;
     private int $lastSocketErrno = 0;
     private string $lastSocketErrstr = '';
@@ -50,10 +57,10 @@ class Socket extends QueueConsumer
     {
         [$transport, $host, $port] = $this->resolveSocketTarget();
         $configuredTimeout = (float)$this->options['timeout'];
-        $attemptTimeoutSeconds = $this->currentAttemptTimeoutMs > 0
-            ? ($this->currentAttemptTimeoutMs / 1000.0)
-            : $configuredTimeout;
-        $timeout = max(0.001, min($configuredTimeout, $attemptTimeoutSeconds));
+        $remainingSeconds = $this->attemptOriginHrtime !== null
+            ? ($this->remainingAttemptMicroseconds() / 1_000_000.0)
+            : ($this->currentAttemptTimeoutMs > 0 ? ($this->currentAttemptTimeoutMs / 1000.0) : $configuredTimeout);
+        $timeout = max(0.001, min($configuredTimeout, $remainingSeconds));
 
         $errno = 0;
         $errstr = '';
@@ -96,39 +103,44 @@ class Socket extends QueueConsumer
         }
 
         $this->currentAttemptTimeoutMs = max(1, $timeoutMs);
+        $configuredTimeoutUs = max(1000, (int)round(((float)$this->options['timeout']) * 1_000_000));
+        $this->attemptBudgetUs = min($configuredTimeoutUs, $this->currentAttemptTimeoutMs * 1000);
+        /** @var array{0:int,1:int} $attemptOrigin */
+        $attemptOrigin = hrtime(false);
+        $this->attemptOriginHrtime = $attemptOrigin;
         $this->forceFreshSocket = $forceFreshConnection;
         $this->lastSocketErrno = 0;
         $this->lastSocketErrstr = '';
 
-        $socket = $this->createSocket();
-        if (!$socket) {
-            $isTimeout = $this->lastSocketErrno === 110
-                || stripos($this->lastSocketErrstr, 'timed out') !== false;
+        try {
+            $socket = $this->createSocket();
+            if (!$socket) {
+                $isTimeout = $this->lastSocketErrno === 110
+                    || stripos($this->lastSocketErrstr, 'timed out') !== false
+                    || $this->remainingAttemptMicroseconds() <= 0;
 
-            return TransportResult::transportFailure(
-                $this->lastSocketErrno,
-                $this->lastSocketErrstr !== '' ? $this->lastSocketErrstr : 'Failed to open socket.',
-                $isTimeout
-            );
-        }
+                return TransportResult::transportFailure(
+                    $this->lastSocketErrno,
+                    $this->lastSocketErrstr !== '' ? $this->lastSocketErrstr : 'Failed to open socket.',
+                    $isTimeout
+                );
+            }
 
-        stream_set_timeout(
-            $socket,
-            intdiv($this->currentAttemptTimeoutMs, 1000),
-            ($this->currentAttemptTimeoutMs % 1000) * 1000
-        );
+            $writeResult = $this->writeRequest($socket, $request);
+            if ($writeResult !== null) {
+                fclose($socket);
 
-        $writeResult = $this->writeRequest($socket, $request);
-        if ($writeResult !== null) {
+                return $writeResult;
+            }
+
+            $response = $this->readHttpResponse($socket);
             fclose($socket);
 
-            return $writeResult;
+            return $response;
+        } finally {
+            $this->attemptOriginHrtime = null;
+            $this->attemptBudgetUs = 0;
         }
-
-        $response = $this->readHttpResponse($socket);
-        fclose($socket);
-
-        return $response;
     }
 
     /**
@@ -178,10 +190,17 @@ class Socket extends QueueConsumer
         $bytesWritten = 0;
 
         while ($bytesWritten < $bytesTotal) {
+            if (!$this->applyRemainingStreamTimeout($socket)) {
+                $message = 'Socket timed out writing request.';
+                $this->handleError(110, $message);
+
+                return TransportResult::transportFailure(110, $message, true);
+            }
+
             $written = @fwrite($socket, substr($request, $bytesWritten));
             if ($written === false || $written === 0) {
                 $meta = stream_get_meta_data($socket);
-                $timedOut = (bool)($meta['timed_out'] ?? false);
+                $timedOut = (bool)($meta['timed_out'] ?? false) || $this->remainingAttemptMicroseconds() <= 0;
                 $message = $timedOut ? 'Socket timed out writing request.' : 'Failed to write to socket.';
                 $this->handleError($timedOut ? 110 : 13, $message);
 
@@ -202,15 +221,22 @@ class Socket extends QueueConsumer
     private function readHttpResponse($socket): TransportResult
     {
         while (true) {
-            $statusLine = @fgets($socket, 8192);
-            if ($statusLine === false) {
-                $meta = stream_get_meta_data($socket);
-                $timedOut = (bool)($meta['timed_out'] ?? false);
-                $message = $timedOut
-                    ? 'Socket timed out reading response headers.'
-                    : 'Failed to read response headers from socket.';
+            if (!$this->applyRemainingStreamTimeout($socket)) {
+                return TransportResult::transportFailure(110, 'Socket timed out reading response headers.', true);
+            }
 
-                return TransportResult::transportFailure($timedOut ? 110 : 13, $message, $timedOut);
+            $statusLine = @fgets($socket, 8192);
+            if ($statusLine === false || !str_ends_with($statusLine, "\n")) {
+                $meta = stream_get_meta_data($socket);
+                $timedOut = (bool)($meta['timed_out'] ?? false)
+                    || ($statusLine === false && $this->remainingAttemptMicroseconds() <= 0);
+                if ($statusLine === false || $timedOut) {
+                    $message = $timedOut
+                        ? 'Socket timed out reading response headers.'
+                        : 'Failed to read response headers from socket.';
+
+                    return TransportResult::transportFailure($timedOut ? 110 : 13, $message, $timedOut);
+                }
             }
 
             $trimmedStatus = rtrim($statusLine, "\r\n");
@@ -226,8 +252,27 @@ class Socket extends QueueConsumer
             $statusReason = isset($matches[2]) ? trim($matches[2]) : '';
             $headers = [];
             $headersTerminated = false;
+            $headerReadTimedOut = false;
 
-            while (($headerLine = @fgets($socket, 8192)) !== false) {
+            while (true) {
+                if (!$this->applyRemainingStreamTimeout($socket)) {
+                    $headerReadTimedOut = true;
+                    break;
+                }
+
+                $headerLine = @fgets($socket, 8192);
+                if ($headerLine === false) {
+                    break;
+                }
+
+                if (!str_ends_with($headerLine, "\n")) {
+                    $meta = stream_get_meta_data($socket);
+                    if ((bool)($meta['timed_out'] ?? false)) {
+                        $headerReadTimedOut = true;
+                        break;
+                    }
+                }
+
                 if (rtrim($headerLine, "\r\n") === '') {
                     $headersTerminated = true;
                     break;
@@ -241,7 +286,9 @@ class Socket extends QueueConsumer
 
             if (!$headersTerminated) {
                 $meta = stream_get_meta_data($socket);
-                $timedOut = (bool)($meta['timed_out'] ?? false);
+                $timedOut = $headerReadTimedOut
+                    || (bool)($meta['timed_out'] ?? false)
+                    || $this->remainingAttemptMicroseconds() <= 0;
                 $message = $timedOut
                     ? 'Socket timed out reading response headers.'
                     : 'Connection closed before HTTP headers completed.';
@@ -278,8 +325,17 @@ class Socket extends QueueConsumer
         if (isset($headers['content-length']) && preg_match('/^\d+$/', $headers['content-length']) === 1) {
             $remaining = min((int)$headers['content-length'], $maxBodyBytes);
             while ($remaining > 0 && !feof($socket)) {
+                if (!$this->applyRemainingStreamTimeout($socket)) {
+                    $this->logBodyReadTimeout($statusCode);
+                    break;
+                }
+
                 $chunk = @fread($socket, $remaining);
                 if ($chunk === false || $chunk === '') {
+                    $meta = stream_get_meta_data($socket);
+                    if ((bool)($meta['timed_out'] ?? false)) {
+                        $this->logBodyReadTimeout($statusCode);
+                    }
                     break;
                 }
                 $body .= $chunk;
@@ -291,8 +347,17 @@ class Socket extends QueueConsumer
 
         if (isset($headers['connection']) && strtolower($headers['connection']) === 'close') {
             while (strlen($body) < $maxBodyBytes && !feof($socket)) {
+                if (!$this->applyRemainingStreamTimeout($socket)) {
+                    $this->logBodyReadTimeout($statusCode);
+                    break;
+                }
+
                 $chunk = @fread($socket, min(8192, $maxBodyBytes - strlen($body)));
                 if ($chunk === false || $chunk === '') {
+                    $meta = stream_get_meta_data($socket);
+                    if ((bool)($meta['timed_out'] ?? false)) {
+                        $this->logBodyReadTimeout($statusCode);
+                    }
                     break;
                 }
                 $body .= $chunk;
@@ -300,6 +365,54 @@ class Socket extends QueueConsumer
         }
 
         return $body;
+    }
+
+    private function logBodyReadTimeout(int $statusCode): void
+    {
+        if ($this->debug()) {
+            error_log(sprintf('[Analytics][%s] Body read timed out after HTTP %d.', $this->type, $statusCode));
+        }
+    }
+
+    /**
+     * @param resource $socket
+     */
+    private function applyRemainingStreamTimeout($socket): bool
+    {
+        $remainingUs = $this->remainingAttemptMicroseconds();
+        if ($remainingUs <= 0) {
+            return false;
+        }
+
+        return stream_set_timeout(
+            $socket,
+            intdiv($remainingUs, 1_000_000),
+            $remainingUs % 1_000_000
+        );
+    }
+
+    private function remainingAttemptMicroseconds(): int
+    {
+        if ($this->attemptOriginHrtime === null) {
+            return max(1, $this->currentAttemptTimeoutMs) * 1000;
+        }
+
+        /** @var array{0:int,1:int} $now */
+        $now = hrtime(false);
+        $deltaSec = $now[0] - $this->attemptOriginHrtime[0];
+        $deltaNano = $now[1] - $this->attemptOriginHrtime[1];
+        if ($deltaNano < 0) {
+            $deltaSec--;
+            $deltaNano += 1_000_000_000;
+        }
+
+        if ($deltaSec > 600) {
+            return 0;
+        }
+
+        $elapsedUs = ($deltaSec * 1_000_000) + intdiv($deltaNano, 1000);
+
+        return $this->attemptBudgetUs - $elapsedUs;
     }
 
     /**
