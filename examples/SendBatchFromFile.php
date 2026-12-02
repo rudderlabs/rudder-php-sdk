@@ -46,11 +46,16 @@ if (!rename($old, $file)) {
     exit(1);
 }
 
-$contents = file_get_contents($file);
-$lines = explode("\n", $contents === false ? '' : $contents);
+$contents = @file_get_contents($file);
+if ($contents === false) {
+    fwrite(STDERR, "error reading $file; the file is kept on disk for recovery\n");
+    exit(1);
+}
+$lines = explode("\n", $contents);
 
 $records = [];
 $indicesByMessageId = [];
+$rejectedLines = [];
 foreach ($lines as $rawLine) {
     $trimmedLine = trim($rawLine);
     if ($trimmedLine === '') {
@@ -58,7 +63,20 @@ foreach ($lines as $rawLine) {
     }
 
     $payload = json_decode($trimmedLine, true);
-    if (!is_array($payload) || !isset($payload['type']) || !is_string($payload['type'])) {
+    if (
+        !is_array($payload)
+        || !isset($payload['type'])
+        || !is_string($payload['type'])
+        || !in_array($payload['type'], ['track', 'identify', 'group', 'page', 'screen', 'alias'], true)
+    ) {
+        $rejectedLines[] = $trimmedLine;
+        continue;
+    }
+
+    try {
+        $dt = new DateTime((string)($payload['timestamp'] ?? 'now'));
+    } catch (Exception $e) {
+        $rejectedLines[] = $trimmedLine;
         continue;
     }
 
@@ -70,7 +88,6 @@ foreach ($lines as $rawLine) {
         $preservedLine = $trimmedLine;
     }
 
-    $dt = new DateTime((string)($payload['timestamp'] ?? 'now'));
     $ts = (float)($dt->getTimestamp() . '.' . $dt->format('u'));
     $idx = count($records);
     $messageId = (string)$payload['messageId'];
@@ -87,6 +104,8 @@ foreach ($lines as $rawLine) {
 $total = count($records);
 $hadError = false;
 
+// Report each error. For queue consumers, the exit status depends on the final delivery
+// outcome, so an attempt that fails and then succeeds on retry does not fail the run.
 $error_handler = static function ($code, $msg) use (&$hadError): void {
     $hadError = true;
     fwrite(STDERR, "$code: $msg\n");
@@ -107,6 +126,11 @@ foreach (['consumer', 'flush_at', 'max_retries', 'max_elapsed_retry_time', 'max_
 }
 
 Rudder::init($args['secret'], $initOptions);
+
+$consumer = Rudder::getConsumer();
+if ($consumer instanceof QueueConsumer) {
+    $consumer->trackDeliveredMessageIds();
+}
 
 $currentBatch = [];
 $nextIndex = 0;
@@ -142,27 +166,36 @@ if (!$stoppedForDeferral) {
     $finalFlushSucceeded = Rudder::flush();
 }
 
-$consumer = Rudder::getConsumer();
-$pendingMessages = $consumer instanceof QueueConsumer ? $consumer->drainPendingMessages() : [];
-$successful = $consumer instanceof QueueConsumer
-    ? $consumer->getDeliveredItemCount()
-    : (($finalFlushSucceeded && !$hadError) ? $total : 0);
-
+/**
+ * Keep every record that the data plane did not acknowledge with HTTP 2xx. This includes records
+ * that are still queued or deferred, records in batches that failed with a terminal status or used
+ * all retries, and records that were not sent.
+ */
 $undeliveredIndices = [];
-foreach ($pendingMessages as $pendingMessage) {
-    if (!is_array($pendingMessage)) {
-        continue;
+if ($consumer instanceof QueueConsumer) {
+    // Remove queued and deferred items so that shutdown does not send records that are restored below.
+    $consumer->drainPendingMessages();
+    $deliveredIndices = [];
+    foreach ($consumer->drainDeliveredMessageIds() as $mid) {
+        if (!empty($indicesByMessageId[$mid])) {
+            $deliveredIndices[array_shift($indicesByMessageId[$mid])] = true;
+        }
     }
-    $mid = isset($pendingMessage['messageId']) ? (string)$pendingMessage['messageId'] : '';
-    if ($mid !== '' && !empty($indicesByMessageId[$mid])) {
-        $matchedIdx = array_shift($indicesByMessageId[$mid]);
-        $undeliveredIndices[$matchedIdx] = true;
+    for ($idx = 0; $idx < $total; $idx++) {
+        if (!isset($deliveredIndices[$idx])) {
+            $undeliveredIndices[$idx] = true;
+        }
+    }
+    $runSucceeded = $undeliveredIndices === [];
+} else {
+    $runSucceeded = !$stoppedForDeferral && $finalFlushSucceeded && !$hadError;
+    if (!$runSucceeded) {
+        for ($idx = 0; $idx < $total; $idx++) {
+            $undeliveredIndices[$idx] = true;
+        }
     }
 }
-
-for ($idx = $nextIndex; $idx < $total; $idx++) {
-    $undeliveredIndices[$idx] = true;
-}
+$successful = $total - count($undeliveredIndices);
 
 if ($undeliveredIndices !== []) {
     ksort($undeliveredIndices);
@@ -181,10 +214,28 @@ if ($undeliveredIndices !== []) {
     }
 }
 
+/**
+ * Keep lines that cannot be sent in a separate file. They are not added back to the input file,
+ * so later runs do not read them again. An operator can repair them and add them to the input file.
+ */
+if ($rejectedLines !== []) {
+    $rejectedFile = $old . '.rejected';
+    $existedBeforeReject = file_exists($rejectedFile);
+    $rejectedContent = implode("\n", $rejectedLines) . "\n";
+    if (file_put_contents($rejectedFile, $rejectedContent, FILE_APPEND | LOCK_EX) === false) {
+        fwrite(STDERR, "error saving unparsable records from $file to $rejectedFile\n");
+        exit(1);
+    }
+    if (!$existedBeforeReject) {
+        @chmod($rejectedFile, $originalPerms);
+    }
+    fwrite(STDERR, count($rejectedLines) . " unparsable records saved to $rejectedFile\n");
+}
+
 @unlink($file);
 
 print("sent $successful from $total requests successfully\n");
-exit(($undeliveredIndices === [] && $finalFlushSucceeded && !$hadError) ? 0 : 1);
+exit(($runSucceeded && $rejectedLines === []) ? 0 : 1);
 
 function isDeferredOutcome(?DeliveryOutcome $outcome): bool
 {

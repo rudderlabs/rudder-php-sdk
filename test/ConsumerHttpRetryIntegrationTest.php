@@ -792,6 +792,143 @@ class ConsumerHttpRetryIntegrationTest extends TestCase
     }
 
     /**
+     * @return array<string,array{0:array<int,array<string,mixed>>,1:array<int,string>}>
+     */
+    public static function fileSenderFailureProvider(): array
+    {
+        return [
+            'terminal 401' => [
+                [['status' => 401, 'reason' => 'Unauthorized', 'headers' => [], 'body' => 'invalid write key']],
+                [],
+            ],
+            'retries exhausted on 503' => [
+                [
+                    ['status' => 503, 'reason' => 'Service Unavailable', 'headers' => [], 'body' => 'unavailable'],
+                    ['status' => 503, 'reason' => 'Service Unavailable', 'headers' => [], 'body' => 'unavailable'],
+                ],
+                ['--max_retries', '1'],
+            ],
+        ];
+    }
+
+    /**
+     * @dataProvider fileSenderFailureProvider
+     * @param array<int,array<string,mixed>> $steps
+     * @param array<int,string> $extraArgs
+     */
+    public function testSendBatchFromFileKeepsRecordsThatWereNotAcknowledged(array $steps, array $extraArgs): void
+    {
+        $workDir = $this->createFileSenderWorkDir();
+        $logPath = $workDir . '/analytics.log';
+
+        try {
+            $url = $this->startFakeServer($steps);
+            $line = $this->fileSenderLine('msg-unacked-1');
+            file_put_contents($logPath, $line . "\n");
+
+            [$exit, $out] = $this->runFileSender($url, $logPath, $extraArgs);
+
+            self::assertSame(1, $exit);
+            self::assertSame('sent 0 from 1 requests successfully', trim($out[0] ?? ''));
+            self::assertSame([$line], file($logPath, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES));
+            self::assertSame([$logPath], glob($workDir . '/*.log') ?: []);
+            self::assertCount(count($steps), $this->readRecordedRequests());
+        } finally {
+            $this->removeFileSenderWorkDir($workDir);
+        }
+    }
+
+    public function testSendBatchFromFileCountsRecoveredRetryAsSuccess(): void
+    {
+        $workDir = $this->createFileSenderWorkDir();
+        $logPath = $workDir . '/analytics.log';
+
+        try {
+            $url = $this->startFakeServer([
+                ['closeBeforeHeaders' => true],
+                ['status' => 200, 'reason' => 'OK', 'headers' => [], 'body' => 'OK'],
+            ]);
+            file_put_contents($logPath, $this->fileSenderLine('msg-recovered-1') . "\n");
+
+            [$exit, $out] = $this->runFileSender($url, $logPath);
+
+            self::assertSame(0, $exit);
+            self::assertSame('sent 1 from 1 requests successfully', trim($out[0] ?? ''));
+            self::assertFileDoesNotExist($logPath);
+            self::assertSame([], glob($workDir . '/*') ?: []);
+            self::assertCount(2, $this->readRecordedRequests());
+        } finally {
+            $this->removeFileSenderWorkDir($workDir);
+        }
+    }
+
+    public function testSendBatchFromFileKeepsUnparsableRecordsAndFails(): void
+    {
+        $workDir = $this->createFileSenderWorkDir();
+        $logPath = $workDir . '/analytics.log';
+
+        try {
+            $url = $this->startFakeServer([
+                ['status' => 200, 'reason' => 'OK', 'headers' => [], 'body' => 'OK'],
+            ]);
+            $validLine = $this->fileSenderLine('msg-valid-1');
+            $truncatedLine = substr($this->fileSenderLine('msg-truncated-2'), 0, 40);
+            file_put_contents($logPath, $validLine . "\n" . $truncatedLine . "\n");
+
+            [$exit, $out] = $this->runFileSender($url, $logPath);
+
+            self::assertSame(1, $exit);
+            self::assertSame('sent 1 from 1 requests successfully', trim($out[0] ?? ''));
+            self::assertFileDoesNotExist($logPath);
+            self::assertSame(
+                [$truncatedLine],
+                file($logPath . '.rejected', FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES)
+            );
+            self::assertSame([], glob($workDir . '/*.log') ?: []);
+            $requests = $this->readRecordedRequests();
+            self::assertCount(1, $requests);
+            $sent = json_decode($requests[0]['body'], true, 512, JSON_THROW_ON_ERROR);
+            self::assertSame(['msg-valid-1'], array_column($sent['batch'], 'messageId'));
+        } finally {
+            $this->removeFileSenderWorkDir($workDir);
+        }
+    }
+
+    public function testSendBatchFromFileKeepsUnreadableInputAndFails(): void
+    {
+        if (function_exists('posix_geteuid') && posix_geteuid() === 0) {
+            self::markTestSkipped('File permissions do not block reads for the root user.');
+        }
+
+        $workDir = $this->createFileSenderWorkDir();
+        $logPath = $workDir . '/analytics.log';
+
+        try {
+            $url = $this->startFakeServer([]);
+            file_put_contents($logPath, $this->fileSenderLine('msg-unreadable-1') . "\n");
+            chmod($logPath, 0000);
+
+            [$exit, $out] = $this->runFileSender($url, $logPath);
+
+            self::assertSame(1, $exit);
+            self::assertSame([], $out);
+            $kept = glob($workDir . '/analytics-*.log') ?: [];
+            self::assertCount(1, $kept);
+            chmod($kept[0], 0600);
+            self::assertSame(
+                [$this->fileSenderLine('msg-unreadable-1')],
+                file($kept[0], FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES)
+            );
+            self::assertCount(0, $this->readRecordedRequests());
+        } finally {
+            foreach (glob($workDir . '/*') ?: [] as $leftover) {
+                @chmod($leftover, 0600);
+            }
+            $this->removeFileSenderWorkDir($workDir);
+        }
+    }
+
+    /**
      * @return array<string,array{0:bool,1:array<string,mixed>,2:int,3:bool}>
      */
     public static function forkCurlDeliveryCountProvider(): array
@@ -845,6 +982,59 @@ class ConsumerHttpRetryIntegrationTest extends TestCase
         if (!$expectedFlushResult) {
             self::assertNotSame([], $errors);
         }
+    }
+
+    private function createFileSenderWorkDir(): string
+    {
+        $workDir = sys_get_temp_dir() . '/rudder-php-filesender-' . bin2hex(random_bytes(6));
+        mkdir($workDir, 0777, true);
+
+        return $workDir;
+    }
+
+    private function removeFileSenderWorkDir(string $workDir): void
+    {
+        foreach (glob($workDir . '/*') ?: [] as $leftover) {
+            @unlink($leftover);
+        }
+        @rmdir($workDir);
+    }
+
+    private function fileSenderLine(string $messageId): string
+    {
+        return json_encode([
+            'userId' => 'u-file',
+            'event' => 'File Event ' . $messageId,
+            'messageId' => $messageId,
+            'timestamp' => '2026-01-01T00:00:00+00:00',
+            'type' => 'track',
+        ], JSON_THROW_ON_ERROR);
+    }
+
+    /**
+     * @param array<int,string> $extraArgs
+     * @return array{0:int,1:array<int,string>}
+     */
+    private function runFileSender(string $url, string $logPath, array $extraArgs = []): array
+    {
+        $cmd = sprintf(
+            '%s --define date.timezone=UTC %s --secret %s --compress_request false --ssl false'
+            . ' --data_plane_url %s --file %s',
+            escapeshellarg(PHP_BINARY),
+            escapeshellarg(__DIR__ . '/../examples/SendBatchFromFile.php'),
+            escapeshellarg('wk-file-sender'),
+            escapeshellarg($url),
+            escapeshellarg($logPath)
+        );
+        foreach ($extraArgs as $arg) {
+            $cmd .= ' ' . escapeshellarg($arg);
+        }
+
+        $out = [];
+        $exit = 0;
+        exec($cmd . ' 2>/dev/null', $out, $exit);
+
+        return [$exit, $out];
     }
 
     /**
