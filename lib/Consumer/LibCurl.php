@@ -68,12 +68,19 @@ class LibCurl extends QueueConsumer
                 &$statusReason,
                 &$headersComplete
             ): int {
+                $curlHandle = $curlHeaderArgs[0];
                 $headerLine = (string)$curlHeaderArgs[1];
                 $headerLength = strlen($headerLine);
                 $trimmed = rtrim($headerLine, "\r\n");
 
                 if ($trimmed === '') {
-                    if ($statusCode >= 200) {
+                    $originStatus = (int)curl_getinfo($curlHandle, CURLINFO_HTTP_CODE);
+                    if ($originStatus === 0) {
+                        $statusCode = 0;
+                        $statusReason = '';
+                        $responseHeaders = [];
+                        $headersComplete = false;
+                    } elseif ($originStatus >= 200 && $statusCode >= 200) {
                         $headersComplete = true;
                     }
 
@@ -101,20 +108,20 @@ class LibCurl extends QueueConsumer
         $responseContent = curl_exec($ch);
         $err = curl_error($ch);
         $errorCode = curl_errno($ch);
+        $resolvedStatus = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
 
-        if ($headersComplete && $statusCode >= 200) {
+        if ($headersComplete && $resolvedStatus >= 200 && $statusCode >= 200) {
             if ($err !== '' && $this->debug()) {
                 error_log(
-                    sprintf('[Analytics][%s] Body read failed after HTTP %d: %s', $this->type, $statusCode, $err)
+                    sprintf('[Analytics][%s] Body read failed after HTTP %d: %s', $this->type, $resolvedStatus, $err)
                 );
             }
 
             $body = is_string($responseContent) ? $responseContent : '';
 
-            return TransportResult::httpResponse($statusCode, $responseHeaders, $body, $statusReason);
+            return TransportResult::httpResponse($resolvedStatus, $responseHeaders, $body, $statusReason);
         }
 
-        $resolvedStatus = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
         if ($err === '' && $resolvedStatus > 0) {
             $body = is_string($responseContent) ? $responseContent : '';
 

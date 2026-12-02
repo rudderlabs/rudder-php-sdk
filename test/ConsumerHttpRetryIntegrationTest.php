@@ -430,6 +430,73 @@ class ConsumerHttpRetryIntegrationTest extends TestCase
         self::assertCount(1, $this->readRecordedRequests());
     }
 
+    public function testLibCurlExcludesProxyConnect200WhenTunnelClosesDuringTls(): void
+    {
+        $proxyUrl = $this->startFakeServer([
+            ['proxyConnectClose' => true],
+            ['proxyConnectClose' => true],
+        ]);
+
+        $savedEnv = [
+            'HTTPS_PROXY' => getenv('HTTPS_PROXY'),
+            'https_proxy' => getenv('https_proxy'),
+            'NO_PROXY' => getenv('NO_PROXY'),
+            'no_proxy' => getenv('no_proxy'),
+        ];
+
+        putenv('HTTPS_PROXY=' . $proxyUrl);
+        putenv('https_proxy=' . $proxyUrl);
+        putenv('NO_PROXY=');
+        putenv('no_proxy=');
+
+        try {
+            $errors = [];
+            $client = new Client('wk-proxy-connect', [
+                'consumer' => 'lib_curl',
+                'data_plane_url' => 'https://dataplane.rudderstack.invalid',
+                'ssl' => true,
+                'compress_request' => false,
+                'flush_at' => 1,
+                'max_retries' => 1,
+                'retry_base_delay' => 10,
+                'retry_jitter_ratio' => 0,
+                'error_handler' => static function (int $code, string $message) use (&$errors): void {
+                    $errors[] = [$code, $message];
+                },
+            ]);
+
+            self::assertFalse($client->track([
+                'userId' => 'u-proxy',
+                'event' => 'Proxied TLS Failure Event',
+                'messageId' => 'msg-proxy-connect',
+            ]));
+
+            $outcome = $client->getLastDeliveryOutcome();
+            self::assertNotNull($outcome);
+            self::assertSame(DeliveryOutcomeKind::RetryExhausted, $outcome->kind);
+            self::assertSame('client-network', $outcome->reason);
+            self::assertNull($outcome->statusCode);
+            self::assertSame(2, $outcome->attempts);
+
+            $requests = $this->readRecordedRequests();
+            self::assertCount(2, $requests);
+            self::assertSame('CONNECT', $requests[0]['method']);
+            self::assertSame('CONNECT', $requests[1]['method']);
+
+            self::assertCount(2, $errors);
+            self::assertSame(CURLE_SSL_CONNECT_ERROR, $errors[0][0]);
+            self::assertSame(CURLE_SSL_CONNECT_ERROR, $errors[1][0]);
+        } finally {
+            foreach ($savedEnv as $name => $value) {
+                if ($value === false) {
+                    putenv($name);
+                } else {
+                    putenv($name . '=' . $value);
+                }
+            }
+        }
+    }
+
     /**
      * @param array<string,mixed> $options
      * @return LibCurl|Socket
@@ -526,7 +593,8 @@ if ($server === false) {
     exit(1);
 }
 $name = stream_socket_get_name($server, false);
-file_put_contents($dir . '/addr.txt', $name);
+file_put_contents($dir . '/addr.tmp', $name);
+rename($dir . '/addr.tmp', $dir . '/addr.txt');
 $steps = json_decode(file_get_contents($dir . '/steps.json'), true);
 
 while (!file_exists($dir . '/stop')) {
@@ -575,6 +643,12 @@ while (!file_exists($dir . '/stop')) {
             FILE_APPEND
         );
         $step = array_shift($steps) ?? ['status' => 200, 'reason' => 'OK', 'headers' => [], 'body' => 'OK'];
+        if (!empty($step['proxyConnectClose'])) {
+            @fwrite($conn, "HTTP/1.1 200 Connection established\r\nProxy-Agent: rudder-fake-proxy\r\n\r\n");
+            @fflush($conn);
+            usleep(20000);
+            break;
+        }
         $delayMs = (int)($step['delayMs'] ?? 0);
         if ($delayMs > 0) {
             usleep($delayMs * 1000);
