@@ -642,6 +642,155 @@ class ConsumerHttpRetryIntegrationTest extends TestCase
         self::assertCount(4, $this->readRecordedRequests());
     }
 
+    public function testSendBatchFromFilePreservesUndeliveredRecordsOnDeferral(): void
+    {
+        $workDir = sys_get_temp_dir() . '/rudder-php-filesender-' . bin2hex(random_bytes(6));
+        mkdir($workDir, 0777, true);
+        $logPath = $workDir . '/analytics.log';
+
+        try {
+            // Case 1: 503 with Retry-After: 6 defers as RetryableLater; input file & permissions stay preserved.
+            $url = $this->startFakeServer([
+                [
+                    'status' => 503,
+                    'reason' => 'Service Unavailable',
+                    'headers' => ['Retry-After' => '6'],
+                    'body' => 'unavailable',
+                ],
+                ['status' => 200, 'reason' => 'OK', 'headers' => [], 'body' => 'OK'],
+            ]);
+
+            $fileWriter = new Client('wk-file-503', [
+                'consumer' => 'file',
+                'filename' => $logPath,
+                'filepermissions' => 0600,
+            ]);
+            self::assertTrue($fileWriter->track([
+                'userId' => 'u-file-1',
+                'event' => 'Deferred File Event',
+                'messageId' => 'msg-file-503',
+            ]));
+            $fileWriter->__destruct();
+
+            $script = __DIR__ . '/../examples/SendBatchFromFile.php';
+            $cmd = sprintf(
+                '%s --define date.timezone=UTC %s --secret %s --compress_request false --ssl false'
+                . ' --data_plane_url %s --file %s',
+                escapeshellarg(PHP_BINARY),
+                escapeshellarg($script),
+                escapeshellarg('wk-file-503'),
+                escapeshellarg($url),
+                escapeshellarg($logPath)
+            );
+
+            $out1 = [];
+            $exit1 = 0;
+            exec($cmd . ' 2>/dev/null', $out1, $exit1);
+
+            self::assertSame(1, $exit1);
+            self::assertSame('sent 0 from 1 requests successfully', trim($out1[0] ?? ''));
+            self::assertFileExists($logPath);
+            self::assertSame(0600, fileperms($logPath) & 0777);
+            self::assertSame([$logPath], glob($workDir . '/*.log') ?: []);
+            self::assertCount(1, $this->readRecordedRequests());
+
+            // Second run succeeds against 200 OK with the preserved messageId and removes the log file.
+            $out2 = [];
+            $exit2 = 0;
+            exec($cmd . ' 2>/dev/null', $out2, $exit2);
+
+            self::assertSame(0, $exit2);
+            self::assertSame('sent 1 from 1 requests successfully', trim($out2[0] ?? ''));
+            self::assertFileDoesNotExist($logPath);
+            self::assertSame([], glob($workDir . '/*.log') ?: []);
+
+            $requests = $this->readRecordedRequests();
+            self::assertCount(2, $requests);
+            $sentFirst = json_decode($requests[0]['body'], true, 512, JSON_THROW_ON_ERROR);
+            $sentSecond = json_decode($requests[1]['body'], true, 512, JSON_THROW_ON_ERROR);
+            self::assertSame('msg-file-503', $sentFirst['batch'][0]['messageId']);
+            self::assertSame('msg-file-503', $sentSecond['batch'][0]['messageId']);
+
+            // Case 2: Partial delivery + RateLimited deferral + concurrent writer append to $logPath.
+            $concurrentEventJson = json_encode([
+                'userId' => 'u-concurrent',
+                'event' => 'Concurrent Event',
+                'messageId' => 'msg-concurrent-4',
+                'timestamp' => date('c'),
+                'type' => 'track',
+            ], JSON_THROW_ON_ERROR);
+
+            $partialUrl = $this->startFakeServer([
+                ['status' => 200, 'reason' => 'OK', 'headers' => [], 'body' => 'OK'],
+                [
+                    'status' => 429,
+                    'reason' => 'Too Many Requests',
+                    'headers' => ['Retry-After' => '6'],
+                    'body' => 'rate limited',
+                    'appendLineToFile' => [
+                        'path' => $logPath,
+                        'line' => $concurrentEventJson,
+                    ],
+                ],
+                ['status' => 200, 'reason' => 'OK', 'headers' => [], 'body' => 'OK'],
+                ['status' => 200, 'reason' => 'OK', 'headers' => [], 'body' => 'OK'],
+                ['status' => 200, 'reason' => 'OK', 'headers' => [], 'body' => 'OK'],
+            ]);
+
+            $partialWriter = new Client('wk-file-partial', [
+                'consumer' => 'file',
+                'filename' => $logPath,
+            ]);
+            foreach (['msg-part-1', 'msg-part-2', 'msg-part-3'] as $mid) {
+                self::assertTrue($partialWriter->track([
+                    'userId' => 'u-part',
+                    'event' => 'Partial ' . $mid,
+                    'messageId' => $mid,
+                ]));
+            }
+            $partialWriter->__destruct();
+
+            $partialCmd = sprintf(
+                '%s --define date.timezone=UTC %s --secret %s --compress_request false --ssl false'
+                . ' --flush_at 1 --data_plane_url %s --file %s',
+                escapeshellarg(PHP_BINARY),
+                escapeshellarg($script),
+                escapeshellarg('wk-file-partial'),
+                escapeshellarg($partialUrl),
+                escapeshellarg($logPath)
+            );
+
+            $outPartial1 = [];
+            $exitPartial1 = 0;
+            exec($partialCmd . ' 2>/dev/null', $outPartial1, $exitPartial1);
+
+            self::assertSame(1, $exitPartial1);
+            self::assertSame('sent 1 from 3 requests successfully', trim($outPartial1[0] ?? ''));
+            self::assertFileExists($logPath);
+
+            $remainingLines = file($logPath, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+            self::assertIsArray($remainingLines);
+            $remainingIds = array_map(
+                static fn (string $line): string => (string)(json_decode($line, true)['messageId'] ?? ''),
+                $remainingLines
+            );
+            self::assertSame(['msg-concurrent-4', 'msg-part-2', 'msg-part-3'], $remainingIds);
+
+            $outPartial2 = [];
+            $exitPartial2 = 0;
+            exec($partialCmd . ' 2>/dev/null', $outPartial2, $exitPartial2);
+
+            self::assertSame(0, $exitPartial2);
+            self::assertSame('sent 3 from 3 requests successfully', trim($outPartial2[0] ?? ''));
+            self::assertFileDoesNotExist($logPath);
+        } finally {
+            foreach (glob($workDir . '/*') ?: [] as $leftover) {
+                @unlink($leftover);
+            }
+            @rmdir($workDir);
+        }
+    }
+
     /**
      * @param array<string,mixed> $options
      * @return LibCurl|Socket
@@ -788,6 +937,13 @@ while (!file_exists($dir . '/stop')) {
             FILE_APPEND
         );
         $step = array_shift($steps) ?? ['status' => 200, 'reason' => 'OK', 'headers' => [], 'body' => 'OK'];
+        if (!empty($step['appendLineToFile']) && is_array($step['appendLineToFile'])) {
+            file_put_contents(
+                (string)$step['appendLineToFile']['path'],
+                (string)$step['appendLineToFile']['line'] . "\n",
+                FILE_APPEND | LOCK_EX
+            );
+        }
         if (!empty($step['proxyConnectClose'])) {
             @fwrite($conn, "HTTP/1.1 200 Connection established\r\nProxy-Agent: rudder-fake-proxy\r\n\r\n");
             @fflush($conn);

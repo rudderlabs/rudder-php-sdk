@@ -105,6 +105,10 @@ class ForkCurl extends QueueConsumer
             unlink($tmpfname);
         }
 
+        if ($exit === 0) {
+            $this->recordDeliveredItems(count($messages));
+        }
+
         return $exit === 0;
     }
 }

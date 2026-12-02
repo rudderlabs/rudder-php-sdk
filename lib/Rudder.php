@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Rudder;
 
+use Rudder\Consumer\Consumer;
+
 class Rudder
 {
     private static ?Client $client = null;
@@ -198,6 +200,18 @@ class Rudder
         self::checkClient();
 
         return self::$client->flush();
+    }
+
+    /**
+     * Return the active consumer instance.
+     *
+     * @throws RudderException
+     */
+    public static function getConsumer(): Consumer
+    {
+        self::checkClient();
+
+        return self::$client->getConsumer();
     }
 
     /**

@@ -41,6 +41,7 @@ abstract class QueueConsumer extends Consumer
 
     private bool $allowDeferral = false;
     private bool $isShuttingDown = false;
+    private int $deliveredItemCount = 0;
 
     /**
      * Process-wide 429 cooldown registry keyed by data plane URL + write key.
@@ -164,6 +165,39 @@ abstract class QueueConsumer extends Consumer
     public function getRetryConfig(): RetryConfig
     {
         return $this->retryConfig;
+    }
+
+    /**
+     * Return the cumulative count of event items delivered with HTTP 2xx on this consumer instance.
+     */
+    public function getDeliveredItemCount(): int
+    {
+        return $this->deliveredItemCount;
+    }
+
+    /**
+     * Remove and return all deferred and queued messages so callers can persist undelivered records externally.
+     *
+     * @return array<int,mixed>
+     */
+    public function drainPendingMessages(): array
+    {
+        $pending = $this->deferredMessages();
+        foreach ($this->queue as $queuedItem) {
+            $pending[] = $queuedItem;
+        }
+
+        $this->deferredBatches = [];
+        $this->queue = [];
+
+        return $pending;
+    }
+
+    protected function recordDeliveredItems(int $count): void
+    {
+        if ($count > 0) {
+            $this->deliveredItemCount += $count;
+        }
     }
 
     /**
@@ -619,6 +653,7 @@ abstract class QueueConsumer extends Consumer
                 : RetryPolicy::classifyTransportFailure($result->isTimeout);
 
             if ($decision->isSuccess()) {
+                $this->recordDeliveredItems(count($messages));
                 $this->lastDeliveryOutcome = new DeliveryOutcome(
                     DeliveryOutcomeKind::Success,
                     null,
