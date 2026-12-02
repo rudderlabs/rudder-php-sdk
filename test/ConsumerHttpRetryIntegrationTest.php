@@ -577,6 +577,71 @@ class ConsumerHttpRetryIntegrationTest extends TestCase
         self::assertSame(200, $clientStalledBody->getLastDeliveryOutcome()?->statusCode);
     }
 
+    public function testSocketPeerClosingBeforeHeadersReportsFinalTransportErrorOnceWhenBudgetExhausted(): void
+    {
+        $url = $this->startFakeServer([
+            ['closeBeforeHeaders' => true],
+            ['closeBeforeHeaders' => true],
+            ['closeBeforeHeaders' => true],
+            ['closeBeforeHeaders' => true],
+        ]);
+
+        // Case 1: max_retries = 0 -> single attempt fails on read, error_handler receives exactly one call.
+        $zeroRetryErrors = [];
+        $clientZeroRetries = new Client('wk-sock-eof-0', [
+            'consumer' => 'socket',
+            'data_plane_url' => $url,
+            'ssl' => false,
+            'compress_request' => false,
+            'flush_at' => 1,
+            'max_retries' => 0,
+            'error_handler' => static function (int $code, string $message) use (&$zeroRetryErrors): void {
+                $zeroRetryErrors[] = [$code, $message];
+            },
+        ]);
+
+        self::assertFalse($clientZeroRetries->track([
+            'userId' => 'u-eof-0',
+            'event' => 'Socket EOF Zero Retries',
+            'messageId' => 'msg-eof-0',
+        ]));
+        $zeroOutcome = $clientZeroRetries->getLastDeliveryOutcome();
+        self::assertNotNull($zeroOutcome);
+        self::assertSame(DeliveryOutcomeKind::RetryExhausted, $zeroOutcome->kind);
+        self::assertSame('client-network', $zeroOutcome->reason);
+        self::assertSame(1, $zeroOutcome->attempts);
+        self::assertSame([[13, 'Failed to read response headers from socket.']], $zeroRetryErrors);
+
+        // Case 2: max_retries = 2 -> 3 attempts fail on read, error_handler still receives final transport error once.
+        $multiRetryErrors = [];
+        $clientMultiRetries = new Client('wk-sock-eof-2', [
+            'consumer' => 'socket',
+            'data_plane_url' => $url,
+            'ssl' => false,
+            'compress_request' => false,
+            'flush_at' => 1,
+            'max_retries' => 2,
+            'retry_base_delay' => 10,
+            'retry_jitter_ratio' => 0,
+            'error_handler' => static function (int $code, string $message) use (&$multiRetryErrors): void {
+                $multiRetryErrors[] = [$code, $message];
+            },
+        ]);
+
+        self::assertFalse($clientMultiRetries->track([
+            'userId' => 'u-eof-2',
+            'event' => 'Socket EOF Multi Retries',
+            'messageId' => 'msg-eof-2',
+        ]));
+        $multiOutcome = $clientMultiRetries->getLastDeliveryOutcome();
+        self::assertNotNull($multiOutcome);
+        self::assertSame(DeliveryOutcomeKind::RetryExhausted, $multiOutcome->kind);
+        self::assertSame('client-network', $multiOutcome->reason);
+        self::assertSame(3, $multiOutcome->attempts);
+        self::assertSame([[13, 'Failed to read response headers from socket.']], $multiRetryErrors);
+        self::assertCount(4, $this->readRecordedRequests());
+    }
+
     /**
      * @param array<string,mixed> $options
      * @return LibCurl|Socket

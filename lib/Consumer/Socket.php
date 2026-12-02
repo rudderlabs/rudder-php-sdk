@@ -122,7 +122,8 @@ class Socket extends QueueConsumer
                 return TransportResult::transportFailure(
                     $this->lastSocketErrno,
                     $this->lastSocketErrstr !== '' ? $this->lastSocketErrstr : 'Failed to open socket.',
-                    $isTimeout
+                    $isTimeout,
+                    true
                 );
             }
 
@@ -194,7 +195,7 @@ class Socket extends QueueConsumer
                 $message = 'Socket timed out writing request.';
                 $this->handleError(110, $message);
 
-                return TransportResult::transportFailure(110, $message, true);
+                return TransportResult::transportFailure(110, $message, true, true);
             }
 
             $written = @fwrite($socket, substr($request, $bytesWritten));
@@ -204,7 +205,7 @@ class Socket extends QueueConsumer
                 $message = $timedOut ? 'Socket timed out writing request.' : 'Failed to write to socket.';
                 $this->handleError($timedOut ? 110 : 13, $message);
 
-                return TransportResult::transportFailure($timedOut ? 110 : 13, $message, $timedOut);
+                return TransportResult::transportFailure($timedOut ? 110 : 13, $message, $timedOut, true);
             }
 
             $bytesWritten += $written;

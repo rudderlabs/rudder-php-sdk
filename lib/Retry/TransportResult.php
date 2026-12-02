@@ -20,7 +20,8 @@ final class TransportResult
         public readonly string $statusReason,
         public readonly int $errorCode,
         public readonly string $errorMessage,
-        public readonly bool $isTimeout
+        public readonly bool $isTimeout,
+        public readonly bool $errorReported = false
     ) {
     }
 
@@ -42,12 +43,17 @@ final class TransportResult
             $statusReason,
             $statusCode,
             $errorMessage !== '' ? $errorMessage : ($body !== '' ? $body : $statusReason),
+            false,
             false
         );
     }
 
-    public static function transportFailure(int $errorCode, string $errorMessage, bool $isTimeout): self
-    {
+    public static function transportFailure(
+        int $errorCode,
+        string $errorMessage,
+        bool $isTimeout,
+        bool $errorReported = false
+    ): self {
         return new self(
             false,
             0,
@@ -56,7 +62,8 @@ final class TransportResult
             '',
             $errorCode,
             $errorMessage,
-            $isTimeout
+            $isTimeout,
+            $errorReported
         );
     }
 }

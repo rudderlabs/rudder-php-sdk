@@ -578,15 +578,7 @@ abstract class QueueConsumer extends Consumer
                 ?? ($state->firstAttemptAtMs + $this->retryConfig->maxElapsedRetryTime);
 
             if ($attemptStartMs >= $deadlineMs) {
-                return $this->finishExhausted(
-                    $state->lastReason ?? 'client-timeout',
-                    $state->lastStatusCode,
-                    $state->lastErrorMessage,
-                    $state->attempt,
-                    $attemptStartMs - $state->firstAttemptAtMs,
-                    $state->lastRetryAfterMs,
-                    $state->lastStatusCode !== null
-                );
+                return $this->finishExhaustedFromState($state, $attemptStartMs);
             }
 
             $retryHeaders = RetryPolicy::buildRetryHeaders(
@@ -613,11 +605,12 @@ abstract class QueueConsumer extends Consumer
                 return $this->finishExhausted(
                     'client-timeout',
                     null,
+                    $result->errorCode,
                     $result->errorMessage,
                     $state->attempt,
                     $afterAttemptMs - $state->firstAttemptAtMs,
                     null,
-                    false
+                    !$result->errorReported
                 );
             }
 
@@ -666,7 +659,9 @@ abstract class QueueConsumer extends Consumer
 
             $state->lastReason = $decision->reason;
             $state->lastStatusCode = $decision->statusCode;
+            $state->lastErrorCode = $result->errorCode;
             $state->lastErrorMessage = $result->errorMessage;
+            $state->lastErrorReported = !$result->headersComplete && $result->errorReported;
             $state->lastRetryAfterMs = $decision->retryAfterMs;
 
             if ($decision->cooldownScope === DeliveryDecision::COOLDOWN_SOURCE_WRITE_KEY) {
@@ -677,15 +672,20 @@ abstract class QueueConsumer extends Consumer
                 );
             }
 
+            $shouldReportAttemptError = $result->headersComplete
+                ? ($decision->statusCode !== null)
+                : !$result->errorReported;
+
             if ($state->attempt >= $this->retryConfig->maxTotalAttempts()) {
                 return $this->finishExhausted(
                     $decision->reason ?? 'client-network',
                     $decision->statusCode,
+                    $result->errorCode,
                     $result->errorMessage,
                     $state->attempt,
                     $afterAttemptMs - $state->firstAttemptAtMs,
                     $decision->retryAfterMs,
-                    $result->headersComplete
+                    $shouldReportAttemptError
                 );
             }
 
@@ -695,7 +695,7 @@ abstract class QueueConsumer extends Consumer
                     $decision,
                     $selectedDelayMs,
                     $afterAttemptMs,
-                    $result->headersComplete,
+                    $shouldReportAttemptError,
                     $resumingDeferred
                 );
             }
@@ -704,11 +704,12 @@ abstract class QueueConsumer extends Consumer
                 return $this->finishExhausted(
                     $decision->reason ?? 'client-timeout',
                     $decision->statusCode,
+                    $result->errorCode,
                     $result->errorMessage,
                     $state->attempt,
                     $afterAttemptMs - $state->firstAttemptAtMs,
                     $decision->retryAfterMs,
-                    $result->headersComplete
+                    $shouldReportAttemptError
                 );
             }
 
@@ -728,29 +729,13 @@ abstract class QueueConsumer extends Consumer
         }
 
         if ($state->deadlineMs !== null && $nowMs >= $state->deadlineMs) {
-            return $this->finishExhausted(
-                $state->lastReason ?? 'client-timeout',
-                $state->lastStatusCode,
-                $state->lastErrorMessage,
-                $state->attempt,
-                $nowMs - $state->firstAttemptAtMs,
-                $state->lastRetryAfterMs,
-                $state->lastStatusCode !== null
-            );
+            return $this->finishExhaustedFromState($state, $nowMs);
         }
 
         $remainingCooldownMs = $cooldownUntil - $nowMs;
         if ($remainingCooldownMs <= $this->retryConfig->maxBlockingRetryDelay) {
             if ($state->deadlineMs !== null && $cooldownUntil >= $state->deadlineMs) {
-                return $this->finishExhausted(
-                    $state->lastReason ?? 'client-timeout',
-                    $state->lastStatusCode,
-                    $state->lastErrorMessage,
-                    $state->attempt,
-                    $nowMs - $state->firstAttemptAtMs,
-                    $state->lastRetryAfterMs,
-                    $state->lastStatusCode !== null
-                );
+                return $this->finishExhaustedFromState($state, $nowMs);
             }
 
             $this->sleepMicroseconds($remainingCooldownMs * 1000);
@@ -786,7 +771,7 @@ abstract class QueueConsumer extends Consumer
         DeliveryDecision $decision,
         int $selectedDelayMs,
         int $afterAttemptMs,
-        bool $headersComplete,
+        bool $shouldReportError,
         bool $resumingDeferred = false
     ): bool {
         $kind = $decision->reason === 'server-429'
@@ -805,8 +790,11 @@ abstract class QueueConsumer extends Consumer
 
         if ($this->allowDeferral && !$this->isShuttingDown) {
             $this->enqueueDeferredBatch($state, $resumingDeferred);
-        } elseif ($headersComplete) {
-            $this->handleError((int)($decision->statusCode ?? 0), $state->lastErrorMessage);
+        } elseif ($shouldReportError) {
+            $this->handleError(
+                $decision->statusCode ?? $state->lastErrorCode,
+                $state->lastErrorMessage
+            );
         }
 
         return false;
@@ -821,17 +809,36 @@ abstract class QueueConsumer extends Consumer
         }
     }
 
+    private function finishExhaustedFromState(DeferredBatch $state, int $nowMs): bool
+    {
+        $shouldReportError = $state->lastStatusCode !== null
+            ? true
+            : ($state->attempt > 0 && !$state->lastErrorReported);
+
+        return $this->finishExhausted(
+            $state->lastReason ?? 'client-timeout',
+            $state->lastStatusCode,
+            $state->lastErrorCode,
+            $state->lastErrorMessage,
+            $state->attempt,
+            $nowMs - $state->firstAttemptAtMs,
+            $state->lastRetryAfterMs,
+            $shouldReportError
+        );
+    }
+
     private function finishExhausted(
         string $reason,
         ?int $statusCode,
+        int $errorCode,
         string $errorMessage,
         int $attempts,
         int $elapsedMs,
         ?int $retryAfterMs,
-        bool $reportHttpError
+        bool $shouldReportError
     ): bool {
-        if ($reportHttpError && $statusCode !== null) {
-            $this->handleError($statusCode, $errorMessage);
+        if ($shouldReportError) {
+            $this->handleError($statusCode ?? $errorCode, $errorMessage);
         }
 
         $this->lastDeliveryOutcome = new DeliveryOutcome(
@@ -910,15 +917,7 @@ abstract class QueueConsumer extends Consumer
             $nowMs = $this->monotonicTimeMs();
 
             if ($batch->deadlineMs !== null && $nowMs >= $batch->deadlineMs) {
-                return $this->finishExhausted(
-                    $batch->lastReason ?? 'client-timeout',
-                    $batch->lastStatusCode,
-                    $batch->lastErrorMessage,
-                    $batch->attempt,
-                    $nowMs - $batch->firstAttemptAtMs,
-                    $batch->lastRetryAfterMs,
-                    $batch->lastStatusCode !== null
-                );
+                return $this->finishExhaustedFromState($batch, $nowMs);
             }
 
             if ($batch->nextRetryAtMs > $nowMs) {
@@ -938,23 +937,20 @@ abstract class QueueConsumer extends Consumer
                         $remainingWaitMs
                     );
 
-                    if ($this->isShuttingDown && $batch->lastStatusCode !== null) {
-                        $this->handleError($batch->lastStatusCode, $batch->lastErrorMessage);
+                    $shouldReportShutdownError = $batch->lastStatusCode !== null
+                        || ($batch->attempt > 0 && !$batch->lastErrorReported);
+                    if ($this->isShuttingDown && $shouldReportShutdownError) {
+                        $this->handleError(
+                            $batch->lastStatusCode ?? $batch->lastErrorCode,
+                            $batch->lastErrorMessage
+                        );
                     }
 
                     return false;
                 }
 
                 if ($batch->deadlineMs !== null && $batch->nextRetryAtMs >= $batch->deadlineMs) {
-                    return $this->finishExhausted(
-                        $batch->lastReason ?? 'client-timeout',
-                        $batch->lastStatusCode,
-                        $batch->lastErrorMessage,
-                        $batch->attempt,
-                        $nowMs - $batch->firstAttemptAtMs,
-                        $batch->lastRetryAfterMs,
-                        $batch->lastStatusCode !== null
-                    );
+                    return $this->finishExhaustedFromState($batch, $nowMs);
                 }
 
                 $this->sleepMicroseconds($remainingWaitMs * 1000);

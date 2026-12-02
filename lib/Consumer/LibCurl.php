@@ -133,7 +133,8 @@ class LibCurl extends QueueConsumer
         return TransportResult::transportFailure(
             $errorCode,
             $err !== '' ? $err : 'cURL transport failure',
-            $errorCode === CURLE_OPERATION_TIMEDOUT
+            $errorCode === CURLE_OPERATION_TIMEDOUT,
+            true
         );
     }
 }
