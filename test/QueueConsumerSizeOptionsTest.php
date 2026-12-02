@@ -5,9 +5,12 @@ declare(strict_types=1);
 namespace Rudder\Test;
 
 use PHPUnit\Framework\TestCase;
+use RecursiveDirectoryIterator;
+use RecursiveIteratorIterator;
 use ReflectionProperty;
 use Rudder\Client;
 use Rudder\Consumer\QueueConsumer;
+use SplFileInfo;
 
 class QueueConsumerSizeOptionsTest extends TestCase
 {
@@ -149,8 +152,8 @@ class QueueConsumerSizeOptionsTest extends TestCase
             'event' => 'Queued Event',
             'properties' => ['payload' => str_repeat('q', 150)],
         ];
-        $singleItemQueueSize = mb_strlen(serialize([$item]), '8bit');
-        $twoItemQueueSize = mb_strlen(serialize([$item, $item]), '8bit');
+        $singleItemQueueSize = strlen(serialize([$item]));
+        $twoItemQueueSize = strlen(serialize([$item, $item]));
 
         $consumer = $this->createConsumer([
             'flush_at' => 10,
@@ -184,7 +187,7 @@ class QueueConsumerSizeOptionsTest extends TestCase
             'event' => 'Oversized First Event',
             'properties' => ['payload' => str_repeat('q', 200)],
         ];
-        $singleItemQueueSize = mb_strlen(serialize([$item]), '8bit');
+        $singleItemQueueSize = strlen(serialize([$item]));
 
         $consumer = $this->createConsumer([
             'flush_at' => 1,
@@ -210,7 +213,7 @@ class QueueConsumerSizeOptionsTest extends TestCase
             'event' => 'Queued Event',
             'properties' => ['payload' => str_repeat('q', 150)],
         ];
-        $singleItemQueueSize = mb_strlen(serialize([$item]), '8bit');
+        $singleItemQueueSize = strlen(serialize([$item]));
 
         $consumer = $this->createConsumer([
             'flush_at' => 10,
@@ -283,6 +286,91 @@ class QueueConsumerSizeOptionsTest extends TestCase
         self::assertInstanceOf(QueueConsumer::class, $consumer);
         self::assertSame(64000, $this->readProtectedInt($consumer, 'max_item_size_bytes'));
         self::assertSame(1048576, $this->readProtectedInt($consumer, 'max_queue_size_bytes'));
+    }
+
+    public function testMultibyteUtf8QueueByteCountsUseRawBytesAndHandleInvalidUtf8(): void
+    {
+        // 50 four-byte UTF-8 rocket emojis = 200 raw UTF-8 bytes in serialize(), not 50 characters.
+        $emojiPayload = str_repeat("\xF0\x9F\x9A\x80", 50);
+        $item = [
+            'userId' => 'user-utf8',
+            'event' => 'UTF-8 Rocket Event',
+            'properties' => ['emoji' => $emojiPayload],
+        ];
+        $exactSerializedBytes = strlen(serialize([$item]));
+
+        $rejectingConsumer = $this->createConsumer([
+            'flush_at' => 10,
+            'max_queue_size_bytes' => $exactSerializedBytes,
+        ]);
+        [$acceptedAtExactCap, $rejectLog] = $this->captureErrorLog(
+            static fn (): bool => $rejectingConsumer->track($item)
+        );
+        self::assertFalse($acceptedAtExactCap);
+        self::assertStringContainsString(
+            'Queue size is larger than ' . $exactSerializedBytes . ' bytes',
+            $rejectLog
+        );
+
+        $acceptingConsumer = $this->createConsumer([
+            'flush_at' => 10,
+            'max_queue_size_bytes' => $exactSerializedBytes + 1,
+        ]);
+        self::assertTrue($acceptingConsumer->track($item));
+        self::assertTrue($acceptingConsumer->flush());
+        self::assertCount(1, $acceptingConsumer->flushedBatches);
+
+        // Invalid UTF-8 bytes cause json_encode() to return false; enqueue must reject without TypeError.
+        [$invalidAccepted, $invalidLog] = $this->captureErrorLog(
+            static fn (): bool => $acceptingConsumer->track([
+                'userId' => 'user-bad-utf8',
+                'event' => "Broken \xB1\x31 UTF-8",
+            ])
+        );
+        self::assertFalse($invalidAccepted);
+        self::assertStringContainsString('Failed to encode item payload', $invalidLog);
+    }
+
+    public function testProductionSourcesDoNotCallMbstringFunctions(): void
+    {
+        $paths = [
+            __DIR__ . '/../lib',
+            __DIR__ . '/../bin',
+        ];
+        $violations = [];
+
+        foreach ($paths as $targetPath) {
+            if (is_file($targetPath)) {
+                $files = [new SplFileInfo($targetPath)];
+            } else {
+                $iterator = new RecursiveIteratorIterator(
+                    new RecursiveDirectoryIterator($targetPath)
+                );
+                $files = [];
+                foreach ($iterator as $entry) {
+                    if (
+                        $entry instanceof SplFileInfo
+                        && $entry->isFile()
+                        && ($entry->getExtension() === 'php' || basename($targetPath) === 'bin')
+                    ) {
+                        $files[] = $entry;
+                    }
+                }
+            }
+
+            foreach ($files as $file) {
+                $source = file_get_contents($file->getPathname());
+                self::assertNotFalse($source);
+                $tokens = token_get_all($source);
+                foreach ($tokens as $token) {
+                    if (is_array($token) && $token[0] === T_STRING && preg_match('/^mb_/i', $token[1]) === 1) {
+                        $violations[] = sprintf('%s:%d (%s)', $file->getFilename(), $token[2], $token[1]);
+                    }
+                }
+            }
+        }
+
+        self::assertSame([], $violations, 'Runtime PHP files must not depend on ext-mbstring functions.');
     }
 
     /**
