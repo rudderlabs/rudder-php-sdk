@@ -1,6 +1,6 @@
 # Migrating from RudderStack PHP SDK 2.x to 3.0
 
-RudderStack PHP SDK `v3.0.0` raises the runtime floor to PHP 8.2, implements the unified RudderStack `http-error-retry` specification across `lib_curl` and `socket`, adds structured delivery outcomes (`DeliveryOutcome`), and deprecates `fork_curl`.
+RudderStack PHP SDK `v3.0.0` raises the runtime floor to PHP 8.3, implements the unified RudderStack `http-error-retry` specification across `lib_curl` and `socket`, adds structured delivery outcomes (`DeliveryOutcome`), enforces strict drop-newest queue-full reporting, and deprecates `fork_curl` for removal in v4.0.
 
 For general setup and options, see [README.md](./README.md).
 
@@ -10,7 +10,7 @@ For general setup and options, see [README.md](./README.md).
 
 | Change | 2.x | 3.0 | Action Needed |
 |:-------|:----|:----|:--------------|
-| Minimum PHP version | `^7.4 \|\| ^8.0` | `^8.2` | Upgrade PHP runtime to PHP 8.2–8.5. |
+| Minimum PHP version | `^7.4 \|\| ^8.0` | `^8.3` | Upgrade PHP runtime to PHP 8.3 to 8.5. |
 | `vlucas/phpdotenv` | Required (`require`) | Dev-only (`require-dev`) | Require `vlucas/phpdotenv` in your application if your app loads `.env` files itself. |
 | `Rudder\Test\` namespace | `autoload` | `autoload-dev` | No impact in application code; test classes are autoloaded only in dev installs. |
 
@@ -76,7 +76,7 @@ Rudder::init('YOUR_WRITE_KEY', [
 3. **Elapsed & Blocking Budgets**:
    - Attempt timeouts (`CURLOPT_TIMEOUT_MS`, `CURLOPT_CONNECTTIMEOUT_MS`, and socket stream timeouts) are clamped to the batch's remaining `max_elapsed_retry_time`, and deferred batches retain the deadline established on their first HTTP attempt.
    - `max_blocking_retry_delay` limits each individual retry or cooldown sleep (not cumulative sleep across `flush()`). When a single wait exceeds `max_blocking_retry_delay`, `flush()` stops blocking, preserves the deferred batch in memory, and sets the last delivery outcome to `RateLimited` or `RetryableLater`.
-   - `max_elapsed_retry_time` bounds cumulative elapsed time across a batch's delivery lifecycle. If a wait or retry attempt cannot complete before that deadline, retrying stops with `RetryExhausted`.
+   - `max_elapsed_retry_time` bounds cumulative elapsed time across a batch's delivery lifecycle (default `30000` ms to protect request-scoped PHP web requests; long-lived workers can configure up to `300000` ms). If a wait or retry attempt cannot complete before that deadline, retrying stops with `RetryExhausted`.
 4. **In-Process `429` Cooldown**:
    - HTTP `429` records an in-process cooldown keyed by `writeKey` + `data_plane_url`.
    - Follow-up calls during an active cooldown beyond `max_blocking_retry_delay` return `false` (`RateLimited`, `attempts = 0`) without issuing extra HTTP requests or advancing attempt counters.
@@ -102,6 +102,7 @@ $outcome = Rudder::getLastDeliveryOutcome();
 
 if (!$ok && $outcome !== null) {
     match ($outcome->kind) {
+        DeliveryOutcomeKind::QueueFull      => error_log("Queue full ({$outcome->reason}); incoming event dropped"),
         DeliveryOutcomeKind::Terminal       => error_log("Terminal failure ({$outcome->reason}, HTTP {$outcome->statusCode})"),
         DeliveryOutcomeKind::RateLimited    => error_log("Rate limited; next delay {$outcome->nextDelayMs}ms"),
         DeliveryOutcomeKind::RetryableLater => error_log("Deferred; next delay {$outcome->nextDelayMs}ms"),
@@ -112,10 +113,10 @@ if (!$ok && $outcome !== null) {
 ```
 
 Available properties on `Rudder\DeliveryOutcome`:
-- `kind`: `Rudder\DeliveryOutcomeKind` (`Success`, `Terminal`, `RetryExhausted`, `RateLimited`, `RetryableLater`)
-- `reason`: `?string` (e.g., `'bad-request'`, `'invalid-write-key'`, `'server-429'`, `'server-503'`, `'client-timeout'`, or `null` on success)
+- `kind`: `Rudder\DeliveryOutcomeKind` (`Success`, `QueueFull`, `Terminal`, `RetryExhausted`, `RateLimited`, `RetryableLater`)
+- `reason`: `?string` (e.g., `'queue-full'`, `'bad-request'`, `'invalid-write-key'`, `'server-429'`, `'server-503'`, `'client-timeout'`, or `null` on success)
 - `statusCode`: `?int`
-- `attempts`: `int` (total HTTP attempts made in that delivery lifecycle)
+- `attempts`: `int` (total HTTP attempts made in that delivery lifecycle; `0` for `QueueFull` drops)
 - `elapsedMs`: `int`
 - `retryAfterMs`: `?int` (parsed integer `Retry-After` header in milliseconds when present, or `null`)
 - `nextDelayMs`: `?int` (selected wait or remaining cooldown in milliseconds when deferred due to `RateLimited` or `RetryableLater`)
@@ -124,5 +125,5 @@ Available properties on `Rudder\DeliveryOutcome`:
 
 ## 5. Consumer Changes (`fork_curl` Deprecation)
 
-- **`fork_curl` is `@deprecated` in v3.0.0.** Because `fork_curl` shells out to a detached background `curl` command, it cannot inspect headers incrementally, honor `Rsa-*` retry metadata headers, split `413` batches, enforce process-wide `429` cooldowns, or populate accurate `DeliveryOutcome` results. It remains in 3.0 for backwards compatibility (passing `--retry` and `--retry-max-time` from bounded `RetryConfig`) and will be removed in a future major release.
+- **`fork_curl` is `@deprecated` in v3.0.0 and scheduled for removal in v4.0.0.** Because `fork_curl` shells out to a detached background `curl` command, it cannot inspect headers incrementally, honor `Rsa-*` retry metadata headers, split `413` batches, enforce process-wide `429` cooldowns, or populate accurate `DeliveryOutcome` results. It remains in 3.0 for backwards compatibility (passing `--retry` and `--retry-max-time` from bounded `RetryConfig`).
 - **Recommended replacement**: Switch `'consumer' => 'lib_curl'` (default) or `'socket'` (when `ext-curl` is unavailable), or `'file'` for log-shipping pipelines.

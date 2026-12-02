@@ -20,7 +20,7 @@ More information on RudderStack can be found [here](https://github.com/rudderlab
 
 ### Requirements
 
-- PHP `>= 8.2` (`ext-json` required)
+- PHP `>= 8.3` (`ext-json` required)
 - Recommended extensions: `ext-curl` (for `lib_curl`), `ext-zlib` (for gzip request compression)
 
 ### Installation
@@ -66,9 +66,9 @@ All options below are optional and can be passed in `$options` to `Rudder::init(
 | `debug` | `bool` | `false` | Logs consumer errors via `error_log()` (and runs deprecated `fork_curl` in the foreground when flushing). Does not change queueing; set `'flush_at' => 1` or call `Rudder::flush()` to send each event immediately. |
 | `ssl` | `bool` | `true` | Use HTTPS/SSL for HTTP delivery. |
 | `tls` | `bool\|string` | `''` | For `socket`, connect with `tls://` instead of `ssl://`. |
-| `error_handler` | `callable` | `null` | Error callback `function (int $code, string $message): void` invoked on terminal, exhausted, or transport failures. |
-| `max_queue_size` | `int` | `10000` | Maximum number of events held in the in-memory queue. |
-| `max_queue_size_bytes` | `int` | `33554432` | Maximum queued byte budget (32 MiB). |
+| `error_handler` | `callable` | `null` | Error callback `function (int $code, string $message): void` invoked on terminal, exhausted, transport, or queue-full failures. |
+| `max_queue_size` | `int` | `10000` | Maximum number of events held in the in-memory queue (drops incoming events when full and reports `DeliveryOutcomeKind::QueueFull`). |
+| `max_queue_size_bytes` | `int` | `33554432` | Maximum queued byte budget (32 MiB; drops incoming events when full and reports `DeliveryOutcomeKind::QueueFull`). |
 | `max_item_size_bytes` | `int` | `32000` | Maximum serialized byte size of a single event (events must also fit inside the 512000-byte batch limit). |
 | `flush_at` | `int` | `100` | Maximum number of events sent per batch request. |
 | `flush_interval` | `int` | `10000` | Sleep duration in milliseconds between queued batches during `flush()` (minimum `1000`). |
@@ -98,7 +98,7 @@ All options below are optional and can be passed in `$options` to `Rudder::init(
   - Unknown `4xx`, `5xx`, and network/timeout errors: Bounded retries with exponential backoff and positive jitter (`>= floor`).
   - Once status line and headers are received, classification completes even if the response body stream truncates early.
 - **Retry Headers & Identity**: Retries preserve existing event `messageId` values and emit `Rsa-Retry-Attempt`, `Rsa-Since-Last-Attempt`, `Rsa-Since-First-Attempt`, and `Rsa-Retry-Reason` on retry attempts only.
-- **Consumers**: `lib_curl` (default) and `socket` implement the full retry and outcome specification synchronously within `flush()`. `file` writes batches locally. `fork_curl` is `@deprecated` in 3.0.0 because detached shell `curl` execution cannot satisfy full retry, cooldown, or `413` splitting semantics.
+- **Consumers**: `lib_curl` (default) and `socket` implement the full retry and outcome specification synchronously within `flush()`. `file` writes batches locally. `fork_curl` is `@deprecated` in 3.0.0 (scheduled for removal in 4.0.0) because detached shell `curl` execution cannot satisfy full retry, cooldown, or `413` splitting semantics.
 
 ## Send Events
 
