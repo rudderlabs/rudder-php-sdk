@@ -792,6 +792,62 @@ class ConsumerHttpRetryIntegrationTest extends TestCase
     }
 
     /**
+     * @return array<string,array{0:bool,1:array<string,mixed>,2:int,3:bool}>
+     */
+    public static function forkCurlDeliveryCountProvider(): array
+    {
+        $ok = ['status' => 200, 'reason' => 'OK', 'headers' => [], 'body' => 'OK'];
+
+        return [
+            'foreground 200' => [true, $ok, 1, true],
+            'foreground 401' => [
+                true,
+                ['status' => 401, 'reason' => 'Unauthorized', 'headers' => [], 'body' => 'no'],
+                0,
+                false,
+            ],
+            'foreground 302' => [
+                true,
+                ['status' => 302, 'reason' => 'Found', 'headers' => ['Location' => '/elsewhere'], 'body' => ''],
+                0,
+                false,
+            ],
+            'background 200' => [false, $ok, 0, true],
+        ];
+    }
+
+    /**
+     * @dataProvider forkCurlDeliveryCountProvider
+     * @param array<string,mixed> $step
+     */
+    public function testForkCurlCountsOnlyConfirmedDeliveries(
+        bool $debug,
+        array $step,
+        int $expectedCount,
+        bool $expectedFlushResult
+    ): void {
+        $url = $this->startFakeServer([$step]);
+        $errors = [];
+        $consumer = new \Rudder\Consumer\ForkCurl('wk-fork-count', [
+            'compress_request' => false,
+            'ssl' => false,
+            'debug' => $debug,
+            'data_plane_url' => $url,
+            'error_handler' => static function (int $code, string $message) use (&$errors): void {
+                $errors[] = $code;
+            },
+        ]);
+
+        $sent = $consumer->flushBatch([$this->sampleEvent('msg-fork-count')]);
+
+        self::assertSame($expectedFlushResult, $sent);
+        self::assertSame($expectedCount, $consumer->getDeliveredItemCount());
+        if (!$expectedFlushResult) {
+            self::assertNotSame([], $errors);
+        }
+    }
+
+    /**
      * @param array<string,mixed> $options
      * @return LibCurl|Socket
      */

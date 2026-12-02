@@ -44,6 +44,13 @@ abstract class QueueConsumer extends Consumer
     private int $deliveredItemCount = 0;
 
     /**
+     * messageIds of items acknowledged with HTTP 2xx, or null when tracking is off.
+     *
+     * @var array<int,string>|null
+     */
+    private ?array $deliveredMessageIds = null;
+
+    /**
      * Process-wide 429 cooldown registry keyed by data plane URL + write key.
      *
      * @var array<string,int>
@@ -169,6 +176,8 @@ abstract class QueueConsumer extends Consumer
 
     /**
      * Return the cumulative count of event items delivered with HTTP 2xx on this consumer instance.
+     *
+     * The fork_curl consumer counts items only in debug mode, where it waits for the response.
      */
     public function getDeliveredItemCount(): int
     {
@@ -193,10 +202,53 @@ abstract class QueueConsumer extends Consumer
         return $pending;
     }
 
-    protected function recordDeliveredItems(int $count): void
+    /**
+     * Start recording the messageId of each item that the data plane acknowledges with HTTP 2xx.
+     *
+     * Tracking is off by default so that long-running processes do not keep a growing list.
+     * Call drainDeliveredMessageIds() to read and clear the recorded IDs.
+     */
+    public function trackDeliveredMessageIds(): void
     {
-        if ($count > 0) {
-            $this->deliveredItemCount += $count;
+        $this->deliveredMessageIds ??= [];
+    }
+
+    /**
+     * Remove and return the messageIds recorded since tracking started or since the last drain.
+     *
+     * Returns one entry for each acknowledged item, so a messageId that was delivered twice appears twice.
+     *
+     * @return array<int,string>
+     */
+    public function drainDeliveredMessageIds(): array
+    {
+        if ($this->deliveredMessageIds === null) {
+            return [];
+        }
+
+        $ids = $this->deliveredMessageIds;
+        $this->deliveredMessageIds = [];
+
+        return $ids;
+    }
+
+    /**
+     * Record items that the data plane acknowledged with HTTP 2xx.
+     *
+     * @param array<int,mixed> $messages
+     */
+    protected function recordDeliveredMessages(array $messages): void
+    {
+        $this->deliveredItemCount += count($messages);
+
+        if ($this->deliveredMessageIds === null) {
+            return;
+        }
+
+        foreach ($messages as $message) {
+            if (is_array($message) && isset($message['messageId']) && is_string($message['messageId'])) {
+                $this->deliveredMessageIds[] = $message['messageId'];
+            }
         }
     }
 
@@ -667,7 +719,7 @@ abstract class QueueConsumer extends Consumer
                 : RetryPolicy::classifyTransportFailure($result->isTimeout);
 
             if ($decision->isSuccess()) {
-                $this->recordDeliveredItems(count($messages));
+                $this->recordDeliveredMessages($messages);
                 $this->lastDeliveryOutcome = new DeliveryOutcome(
                     DeliveryOutcomeKind::Success,
                     null,
