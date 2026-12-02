@@ -50,6 +50,13 @@ abstract class QueueConsumer extends Consumer
     private static array $cooldownRegistry = [];
 
     /**
+     * Process-start monotonic clock origin from hrtime(false) [seconds, nanoseconds].
+     *
+     * @var array{0:int,1:int}|null
+     */
+    private static ?array $monotonicOrigin = null;
+
+    /**
      * Store our secret and options as part of this consumer
      * @param string $secret
      * @param array $options
@@ -492,7 +499,33 @@ abstract class QueueConsumer extends Consumer
 
     protected function monotonicTimeMs(): int
     {
-        return intdiv(hrtime(true), 1_000_000);
+        /** @var array{0:int,1:int} $now */
+        $now = hrtime(false);
+        if (self::$monotonicOrigin === null) {
+            self::$monotonicOrigin = $now;
+
+            return 0;
+        }
+
+        return self::elapsedMsFromHrtime(self::$monotonicOrigin, $now);
+    }
+
+    /**
+     * Calculate elapsed milliseconds from two hrtime(false) [seconds, nanoseconds] tuples.
+     *
+     * @param array{0:int,1:int} $origin
+     * @param array{0:int,1:int} $current
+     */
+    protected static function elapsedMsFromHrtime(array $origin, array $current): int
+    {
+        $deltaSec = $current[0] - $origin[0];
+        $deltaNano = $current[1] - $origin[1];
+        if ($deltaNano < 0) {
+            $deltaSec--;
+            $deltaNano += 1_000_000_000;
+        }
+
+        return ($deltaSec * 1000) + intdiv($deltaNano, 1_000_000);
     }
 
     protected function sleepMicroseconds(int $microseconds): void

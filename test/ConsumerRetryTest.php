@@ -323,6 +323,53 @@ class ConsumerRetryTest extends TestCase
         self::assertCount(1, $consumerB->recordedRequests);
     }
 
+    public function testMonotonicClockUses32BitSafeHrtimeTupleRelativeToProcessStart(): void
+    {
+        $clockProbe = new class ('clock-key') extends QueueConsumer {
+            public function flushBatch(array $batch): bool
+            {
+                return true;
+            }
+
+            public function nowMs(): int
+            {
+                return $this->monotonicTimeMs();
+            }
+
+            /**
+             * @param array{0:int,1:int} $origin
+             * @param array{0:int,1:int} $current
+             */
+            public static function diffMs(array $origin, array $current): int
+            {
+                return self::elapsedMsFromHrtime($origin, $current);
+            }
+        };
+
+        // >24.85 days of host uptime (2,147,000,000s * 1000 would overflow 32-bit PHP_INT_MAX
+        // without subtracting the process-start origin).
+        self::assertSame(
+            1250,
+            $clockProbe::diffMs([2_147_000_000, 900_000_000], [2_147_000_002, 150_000_000])
+        );
+
+        // Exact floor millisecond borrow across second boundary (399.6ms -> 399ms, not 400ms)
+        self::assertSame(
+            399,
+            $clockProbe::diffMs([100, 800_500_000], [101, 200_100_000])
+        );
+        self::assertSame(
+            0,
+            $clockProbe::diffMs([500, 123_456_789], [500, 123_456_789])
+        );
+
+        $firstMs = $clockProbe->nowMs();
+        usleep(5000);
+        $secondMs = $clockProbe->nowMs();
+        self::assertGreaterThanOrEqual(0, $firstMs);
+        self::assertGreaterThanOrEqual($firstMs + 3, $secondMs);
+    }
+
     /**
      * @template T
      * @param callable():T $callback
