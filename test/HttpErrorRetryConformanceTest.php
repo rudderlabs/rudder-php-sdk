@@ -460,6 +460,7 @@ class HttpErrorRetryConformanceTest extends TestCase
                     'ssl' => false,
                     'flush_at' => 1,
                     'max_blocking_retry_delay' => 5000,
+                    'max_elapsed_retry_time' => 300000,
                     'retry_jitter_ratio' => 0,
                 ]);
                 $consumer->enqueueTransportStep(

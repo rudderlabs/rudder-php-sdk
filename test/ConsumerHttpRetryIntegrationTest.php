@@ -309,6 +309,7 @@ class ConsumerHttpRetryIntegrationTest extends TestCase
             'flush_at' => 1,
             'flush_interval' => 1000,
             'max_blocking_retry_delay' => 5000,
+            'max_elapsed_retry_time' => 120000,
             'retry_jitter_ratio' => 0,
             'error_handler' => static function (int $code, string $message) use (&$errors): void {
                 $errors[] = [$code, $message];

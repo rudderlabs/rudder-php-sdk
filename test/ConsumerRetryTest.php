@@ -370,6 +370,195 @@ class ConsumerRetryTest extends TestCase
         self::assertGreaterThanOrEqual($firstMs + 3, $secondMs);
     }
 
+    public function testDeferredBatchRetainsFirstAttemptDeadlineAcrossFlushes(): void
+    {
+        $errors = [];
+        $consumer = new RetryTestConsumer('deadline-retain-key', [
+            'data_plane_url' => 'http://deadline-retain.local',
+            'ssl' => false,
+            'flush_at' => 1,
+            'max_elapsed_retry_time' => 200,
+            'max_blocking_retry_delay' => 100,
+            'retry_jitter_ratio' => 0,
+            'error_handler' => static function (int $code, string $message) use (&$errors): void {
+                $errors[] = [$code, $message];
+            },
+        ]);
+        $consumer->enqueueTransportStep(
+            TransportResult::httpResponse(503, ['Retry-After' => '1'], 'Unavailable', 'Service Unavailable')
+        );
+        $consumer->enqueueTransportStep(TransportResult::httpResponse(200, [], 'OK', 'OK'));
+
+        self::assertFalse($consumer->track([
+            'userId' => 'user-1',
+            'event' => 'Deferred Past Deadline',
+            'messageId' => 'msg-deadline-1',
+        ]));
+        self::assertSame(DeliveryOutcomeKind::RetryableLater, $consumer->getLastDeliveryOutcome()?->kind);
+        self::assertCount(1, $consumer->recordedRequests);
+        self::assertSame([], $errors);
+
+        $consumer->advanceVirtualTimeMs(1000);
+        self::assertFalse($consumer->flush());
+        self::assertCount(1, $consumer->recordedRequests);
+        self::assertSame([], $consumer->recordedSleepsUs);
+        self::assertSame(DeliveryOutcomeKind::RetryExhausted, $consumer->getLastDeliveryOutcome()?->kind);
+        self::assertSame('server-503', $consumer->getLastDeliveryOutcome()?->reason);
+        self::assertSame(1, $consumer->getLastDeliveryOutcome()?->attempts);
+        self::assertSame([[503, 'Unavailable']], $errors);
+
+        // Also verify flushDeferredBatches does not sleep when nextRetryAtMs reaches the retained deadline.
+        $consumerNoSleep = new RetryTestConsumer('deadline-fit-key', [
+            'data_plane_url' => 'http://deadline-fit.local',
+            'ssl' => false,
+            'flush_at' => 1,
+            'max_elapsed_retry_time' => 1000,
+            'max_blocking_retry_delay' => 500,
+            'retry_jitter_ratio' => 0,
+        ]);
+        $consumerNoSleep->setVirtualTimeMs(10);
+        $consumerNoSleep->enqueueTransportStep(
+            TransportResult::httpResponse(503, ['Retry-After' => '1'], 'Unavailable', 'Service Unavailable')
+        );
+        self::assertFalse($consumerNoSleep->track([
+            'userId' => 'user-1',
+            'event' => 'Deferred Exact Deadline',
+            'messageId' => 'msg-deadline-2',
+        ]));
+        $consumerNoSleep->setVirtualTimeMs(600);
+        self::assertFalse($consumerNoSleep->flush());
+        self::assertSame([], $consumerNoSleep->recordedSleepsUs);
+        self::assertCount(1, $consumerNoSleep->recordedRequests);
+        self::assertSame(DeliveryOutcomeKind::RetryExhausted, $consumerNoSleep->getLastDeliveryOutcome()?->kind);
+
+        // A batch deferred at attempt === 0 due to peer 429 cooldown starts its own deadline on its first attempt.
+        QueueConsumer::resetCooldowns();
+        $peerA = new RetryTestConsumer('peer-deadline-key', [
+            'data_plane_url' => 'http://peer-deadline.local',
+            'ssl' => false,
+            'flush_at' => 1,
+            'max_retries' => 0,
+            'retry_jitter_ratio' => 0,
+        ]);
+        $peerA->enqueueTransportStep(
+            TransportResult::httpResponse(429, ['Retry-After' => '1'], 'Rate limited', 'Too Many Requests')
+        );
+        self::assertFalse($peerA->track(['userId' => 'u1', 'event' => 'Trigger Cooldown', 'messageId' => 'm-a']));
+
+        $peerB = new RetryTestConsumer('peer-deadline-key', [
+            'data_plane_url' => 'http://peer-deadline.local',
+            'ssl' => false,
+            'flush_at' => 1,
+            'max_elapsed_retry_time' => 500,
+            'max_blocking_retry_delay' => 100,
+            'retry_base_delay' => 100,
+            'retry_jitter_ratio' => 0,
+        ]);
+        $peerB->setVirtualTimeMs(100);
+        $peerB->enqueueTransportStep(TransportResult::httpResponse(503, [], 'Unavailable', 'Service Unavailable'));
+        $peerB->enqueueTransportStep(TransportResult::httpResponse(200, [], 'OK', 'OK'));
+
+        self::assertFalse($peerB->track(['userId' => 'u2', 'event' => 'Cooldown Deferred', 'messageId' => 'm-b']));
+        self::assertCount(0, $peerB->recordedRequests);
+
+        $peerB->setVirtualTimeMs(1100);
+        self::assertTrue($peerB->flush());
+        self::assertCount(2, $peerB->recordedRequests);
+        self::assertSame(DeliveryOutcomeKind::Success, $peerB->getLastDeliveryOutcome()?->kind);
+    }
+
+    public function test413SplitWaitsOrDefersSecondHalfWhenFirstHalfTriggers429Cooldown(): void
+    {
+        // Case 1: cooldown <= max_blocking_retry_delay -> second half waits out cooldown before sending.
+        $consumerWait = new RetryTestConsumer('split-wait-key', [
+            'data_plane_url' => 'http://split-wait.local',
+            'ssl' => false,
+            'flush_at' => 10,
+            'max_retries' => 0,
+            'max_blocking_retry_delay' => 5000,
+            'retry_jitter_ratio' => 0,
+        ]);
+        $consumerWait->enqueueTransportStep(
+            TransportResult::httpResponse(413, [], 'Too large', 'Payload Too Large')
+        );
+        $consumerWait->enqueueTransportStep(
+            TransportResult::httpResponse(429, ['Retry-After' => '1'], 'Rate limited', 'Too Many Requests')
+        );
+        $consumerWait->enqueueTransportStep(TransportResult::httpResponse(200, [], 'OK', 'OK'));
+
+        self::assertTrue($consumerWait->track(['userId' => 'u1', 'event' => 'Left', 'messageId' => 'left-1']));
+        self::assertTrue($consumerWait->track(['userId' => 'u2', 'event' => 'Right', 'messageId' => 'right-1']));
+        self::assertFalse($consumerWait->flush());
+
+        self::assertCount(3, $consumerWait->recordedRequests);
+        self::assertSame(0, $consumerWait->recordedRequests[1]['sentAtMs']);
+        self::assertSame(1000, $consumerWait->recordedRequests[2]['sentAtMs']);
+        self::assertSame([1000000], $consumerWait->recordedSleepsUs);
+
+        // Case 2: cooldown > max_blocking_retry_delay -> second half defers without sending at t=0.
+        QueueConsumer::resetCooldowns();
+        $consumerDefer = new RetryTestConsumer('split-defer-key', [
+            'data_plane_url' => 'http://split-defer.local',
+            'ssl' => false,
+            'flush_at' => 10,
+            'max_retries' => 0,
+            'max_blocking_retry_delay' => 100,
+            'retry_jitter_ratio' => 0,
+        ]);
+        $consumerDefer->enqueueTransportStep(
+            TransportResult::httpResponse(413, [], 'Too large', 'Payload Too Large')
+        );
+        $consumerDefer->enqueueTransportStep(
+            TransportResult::httpResponse(429, ['Retry-After' => '1'], 'Rate limited', 'Too Many Requests')
+        );
+        $consumerDefer->enqueueTransportStep(TransportResult::httpResponse(200, [], 'OK', 'OK'));
+
+        self::assertTrue($consumerDefer->track(['userId' => 'u1', 'event' => 'Left', 'messageId' => 'left-2']));
+        self::assertTrue($consumerDefer->track(['userId' => 'u2', 'event' => 'Right', 'messageId' => 'right-2']));
+        self::assertFalse($consumerDefer->flush());
+
+        self::assertCount(2, $consumerDefer->recordedRequests);
+        self::assertSame([], $consumerDefer->recordedSleepsUs);
+
+        $consumerDefer->advanceVirtualTimeMs(1000);
+        self::assertTrue($consumerDefer->flush());
+        self::assertCount(3, $consumerDefer->recordedRequests);
+        self::assertSame('right-2', $consumerDefer->recordedRequests[2]['messages'][0]['messageId']);
+
+        // Case 3: when both split halves defer, FIFO [left, right] order is preserved on resume.
+        QueueConsumer::resetCooldowns();
+        $consumerOrder = new RetryTestConsumer('split-order-key', [
+            'data_plane_url' => 'http://split-order.local',
+            'ssl' => false,
+            'flush_at' => 10,
+            'max_retries' => 1,
+            'max_blocking_retry_delay' => 100,
+            'retry_jitter_ratio' => 0,
+        ]);
+        $consumerOrder->enqueueTransportStep(
+            TransportResult::httpResponse(413, [], 'Too large', 'Payload Too Large')
+        );
+        $consumerOrder->enqueueTransportStep(
+            TransportResult::httpResponse(503, ['Retry-After' => '1'], 'Unavailable', 'Service Unavailable')
+        );
+        $consumerOrder->enqueueTransportStep(
+            TransportResult::httpResponse(503, ['Retry-After' => '1'], 'Unavailable', 'Service Unavailable')
+        );
+        $consumerOrder->enqueueTransportStep(TransportResult::httpResponse(200, [], 'OK', 'OK'));
+        $consumerOrder->enqueueTransportStep(TransportResult::httpResponse(200, [], 'OK', 'OK'));
+
+        self::assertTrue($consumerOrder->track(['userId' => 'u1', 'event' => 'Left', 'messageId' => 'left-3']));
+        self::assertTrue($consumerOrder->track(['userId' => 'u2', 'event' => 'Right', 'messageId' => 'right-3']));
+        self::assertFalse($consumerOrder->flush());
+        self::assertCount(3, $consumerOrder->recordedRequests);
+
+        $consumerOrder->advanceVirtualTimeMs(1000);
+        self::assertTrue($consumerOrder->flush());
+        self::assertCount(5, $consumerOrder->recordedRequests);
+        self::assertSame('left-3', $consumerOrder->recordedRequests[3]['messages'][0]['messageId']);
+        self::assertSame('right-3', $consumerOrder->recordedRequests[4]['messages'][0]['messageId']);
+    }
+
     /**
      * @template T
      * @param callable():T $callback

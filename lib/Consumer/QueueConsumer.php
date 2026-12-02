@@ -545,7 +545,7 @@ abstract class QueueConsumer extends Consumer
         return $this->protocol . $this->host . "\n" . $this->secret;
     }
 
-    private function deliverBatchState(DeferredBatch $state): bool
+    private function deliverBatchState(DeferredBatch $state, bool $resumingDeferred = false): bool
     {
         $messages = $state->messages;
         $wirePayload = $this->compress_request ? gzencode($state->jsonPayload) : $state->jsonPayload;
@@ -562,19 +562,21 @@ abstract class QueueConsumer extends Consumer
             return false;
         }
 
-        $cycleStartMs = $this->monotonicTimeMs();
-        if ($state->attempt === 0) {
-            $state->firstAttemptAtMs = $cycleStartMs;
-        }
-        $deadlineMs = $cycleStartMs + $this->retryConfig->maxElapsedRetryTime;
         $forceFreshConnection = $state->attempt > 0;
 
         while (true) {
-            if (!$this->deferIfCoolingDown($state)) {
+            if (!$this->deferIfCoolingDown($state, $resumingDeferred)) {
                 return false;
             }
 
             $attemptStartMs = $this->monotonicTimeMs();
+            if ($state->attempt === 0) {
+                $state->firstAttemptAtMs = $attemptStartMs;
+                $state->deadlineMs = $attemptStartMs + $this->retryConfig->maxElapsedRetryTime;
+            }
+            $deadlineMs = $state->deadlineMs
+                ?? ($state->firstAttemptAtMs + $this->retryConfig->maxElapsedRetryTime);
+
             if ($attemptStartMs >= $deadlineMs) {
                 return $this->finishExhausted(
                     $state->lastReason ?? 'client-timeout',
@@ -693,7 +695,8 @@ abstract class QueueConsumer extends Consumer
                     $decision,
                     $selectedDelayMs,
                     $afterAttemptMs,
-                    $result->headersComplete
+                    $result->headersComplete,
+                    $resumingDeferred
                 );
             }
 
@@ -714,7 +717,7 @@ abstract class QueueConsumer extends Consumer
         }
     }
 
-    private function deferIfCoolingDown(DeferredBatch $state): bool
+    private function deferIfCoolingDown(DeferredBatch $state, bool $resumingDeferred = false): bool
     {
         $nowMs = $this->monotonicTimeMs();
         $scopeKey = $this->scopeKey();
@@ -724,8 +727,37 @@ abstract class QueueConsumer extends Consumer
             return true;
         }
 
+        if ($state->deadlineMs !== null && $nowMs >= $state->deadlineMs) {
+            return $this->finishExhausted(
+                $state->lastReason ?? 'client-timeout',
+                $state->lastStatusCode,
+                $state->lastErrorMessage,
+                $state->attempt,
+                $nowMs - $state->firstAttemptAtMs,
+                $state->lastRetryAfterMs,
+                $state->lastStatusCode !== null
+            );
+        }
+
         $remainingCooldownMs = $cooldownUntil - $nowMs;
         if ($remainingCooldownMs <= $this->retryConfig->maxBlockingRetryDelay) {
+            if ($state->deadlineMs !== null && $cooldownUntil >= $state->deadlineMs) {
+                return $this->finishExhausted(
+                    $state->lastReason ?? 'client-timeout',
+                    $state->lastStatusCode,
+                    $state->lastErrorMessage,
+                    $state->attempt,
+                    $nowMs - $state->firstAttemptAtMs,
+                    $state->lastRetryAfterMs,
+                    $state->lastStatusCode !== null
+                );
+            }
+
+            $this->sleepMicroseconds($remainingCooldownMs * 1000);
+            if ((self::$cooldownRegistry[$scopeKey] ?? 0) <= $this->monotonicTimeMs()) {
+                unset(self::$cooldownRegistry[$scopeKey]);
+            }
+
             return true;
         }
 
@@ -734,14 +766,14 @@ abstract class QueueConsumer extends Consumer
             DeliveryOutcomeKind::RateLimited,
             'server-429',
             null,
-            0,
-            0,
+            $state->attempt,
+            $state->attempt > 0 ? max(0, $nowMs - $state->firstAttemptAtMs) : 0,
             null,
             $remainingCooldownMs
         );
 
         if ($this->allowDeferral && !$this->isShuttingDown) {
-            array_unshift($this->deferredBatches, $state);
+            $this->enqueueDeferredBatch($state, $resumingDeferred);
         } else {
             $this->handleError(429, 'Rate limit cooldown active');
         }
@@ -754,7 +786,8 @@ abstract class QueueConsumer extends Consumer
         DeliveryDecision $decision,
         int $selectedDelayMs,
         int $afterAttemptMs,
-        bool $headersComplete
+        bool $headersComplete,
+        bool $resumingDeferred = false
     ): bool {
         $kind = $decision->reason === 'server-429'
             ? DeliveryOutcomeKind::RateLimited
@@ -771,12 +804,21 @@ abstract class QueueConsumer extends Consumer
         );
 
         if ($this->allowDeferral && !$this->isShuttingDown) {
-            array_unshift($this->deferredBatches, $state);
+            $this->enqueueDeferredBatch($state, $resumingDeferred);
         } elseif ($headersComplete) {
             $this->handleError((int)($decision->statusCode ?? 0), $state->lastErrorMessage);
         }
 
         return false;
+    }
+
+    private function enqueueDeferredBatch(DeferredBatch $state, bool $prepend): void
+    {
+        if ($prepend) {
+            array_unshift($this->deferredBatches, $state);
+        } else {
+            $this->deferredBatches[] = $state;
+        }
     }
 
     private function finishExhausted(
@@ -867,6 +909,18 @@ abstract class QueueConsumer extends Consumer
             $batch = array_shift($this->deferredBatches);
             $nowMs = $this->monotonicTimeMs();
 
+            if ($batch->deadlineMs !== null && $nowMs >= $batch->deadlineMs) {
+                return $this->finishExhausted(
+                    $batch->lastReason ?? 'client-timeout',
+                    $batch->lastStatusCode,
+                    $batch->lastErrorMessage,
+                    $batch->attempt,
+                    $nowMs - $batch->firstAttemptAtMs,
+                    $batch->lastRetryAfterMs,
+                    $batch->lastStatusCode !== null
+                );
+            }
+
             if ($batch->nextRetryAtMs > $nowMs) {
                 $remainingWaitMs = $batch->nextRetryAtMs - $nowMs;
                 if ($remainingWaitMs > $this->retryConfig->maxBlockingRetryDelay) {
@@ -879,7 +933,7 @@ abstract class QueueConsumer extends Consumer
                         $batch->lastReason,
                         $batch->lastStatusCode,
                         $batch->attempt,
-                        max(0, $nowMs - $batch->firstAttemptAtMs),
+                        $batch->attempt > 0 ? max(0, $nowMs - $batch->firstAttemptAtMs) : 0,
                         $batch->lastRetryAfterMs,
                         $remainingWaitMs
                     );
@@ -891,10 +945,22 @@ abstract class QueueConsumer extends Consumer
                     return false;
                 }
 
+                if ($batch->deadlineMs !== null && $batch->nextRetryAtMs >= $batch->deadlineMs) {
+                    return $this->finishExhausted(
+                        $batch->lastReason ?? 'client-timeout',
+                        $batch->lastStatusCode,
+                        $batch->lastErrorMessage,
+                        $batch->attempt,
+                        $nowMs - $batch->firstAttemptAtMs,
+                        $batch->lastRetryAfterMs,
+                        $batch->lastStatusCode !== null
+                    );
+                }
+
                 $this->sleepMicroseconds($remainingWaitMs * 1000);
             }
 
-            if (!$this->deliverBatchState($batch)) {
+            if (!$this->deliverBatchState($batch, true)) {
                 return false;
             }
         }

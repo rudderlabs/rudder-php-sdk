@@ -22,7 +22,8 @@ final class DeferredBatch
         public int $nextRetryAtMs = 0,
         public ?int $lastStatusCode = null,
         public string $lastErrorMessage = '',
-        public ?int $lastRetryAfterMs = null
+        public ?int $lastRetryAfterMs = null,
+        public ?int $deadlineMs = null
     ) {
     }
 }
