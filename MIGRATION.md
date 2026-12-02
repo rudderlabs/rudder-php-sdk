@@ -103,7 +103,7 @@ $outcome = Rudder::getLastDeliveryOutcome();
 if (!$ok && $outcome !== null) {
     match ($outcome->kind) {
         DeliveryOutcomeKind::Terminal       => error_log("Terminal failure ({$outcome->reason}, HTTP {$outcome->statusCode})"),
-        DeliveryOutcomeKind::RateLimited    => error_log("Rate limited; retry after {$outcome->retryAfterMs}ms"),
+        DeliveryOutcomeKind::RateLimited    => error_log("Rate limited; next delay {$outcome->nextDelayMs}ms"),
         DeliveryOutcomeKind::RetryableLater => error_log("Deferred; next delay {$outcome->nextDelayMs}ms"),
         DeliveryOutcomeKind::RetryExhausted => error_log("Exhausted {$outcome->attempts} attempts in {$outcome->elapsedMs}ms"),
         DeliveryOutcomeKind::Success        => null,
@@ -117,8 +117,8 @@ Available properties on `Rudder\DeliveryOutcome`:
 - `statusCode`: `?int`
 - `attempts`: `int` (total HTTP attempts made in that delivery lifecycle)
 - `elapsedMs`: `int`
-- `retryAfterMs`: `?int`
-- `nextDelayMs`: `?int` (set when deferred due to `RateLimited` or `RetryableLater`)
+- `retryAfterMs`: `?int` (parsed integer `Retry-After` header in milliseconds when present, or `null`)
+- `nextDelayMs`: `?int` (selected wait or remaining cooldown in milliseconds when deferred due to `RateLimited` or `RetryableLater`)
 
 ---
 
