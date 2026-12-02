@@ -63,7 +63,7 @@ All options below are optional and can be passed in `$options` to `Rudder::init(
 |:-----|:-----|:--------------|:------------|
 | `consumer` | `string` | `lib_curl` | Delivery consumer (`lib_curl`, `socket`, `file`, or deprecated `fork_curl`). |
 | `data_plane_url` | `string` | `hosted.rudderlabs.com` | Data Plane host or URL (`http://` / `https://` prefix optional when `ssl` is set). |
-| `debug` | `bool` | `false` | Enables error logging and flushes immediately on each call instead of waiting for `flush_at`. |
+| `debug` | `bool` | `false` | Logs consumer errors via `error_log()` (and runs deprecated `fork_curl` in the foreground when flushing). Does not change queueing; set `'flush_at' => 1` or call `Rudder::flush()` to send each event immediately. |
 | `ssl` | `bool` | `true` | Use HTTPS/SSL for HTTP delivery. |
 | `tls` | `bool\|string` | `''` | For `socket`, connect with `tls://` instead of `ssl://`. |
 | `error_handler` | `callable` | `null` | Error callback `function (int $code, string $message): void` invoked on terminal, exhausted, or transport failures. |
@@ -78,13 +78,13 @@ All options below are optional and can be passed in `$options` to `Rudder::init(
 | `curl_connecttimeout` | `int` | `300` | Connect timeout in seconds for `lib_curl` (bounded by remaining `max_elapsed_retry_time`). |
 | `filename` | `string` | `sys_get_temp_dir() . '/analytics.log'` | Log file path used by the `file` consumer. |
 | `filepermissions` | `int` | `0644` | File mode applied when creating/opening the `file` consumer output file. |
-| `max_retries` | `int` | `3` | Maximum retry attempts after the initial request (clamped to `0`–`10`). |
-| `max_elapsed_retry_time` | `int` | `30000` | Total wall-clock elapsed budget in milliseconds per delivery lifecycle (clamped to `100`–`300000`). |
-| `retry_base_delay` | `int` | `100` | Initial exponential backoff delay in milliseconds (clamped to `10`–`30000`). |
-| `max_retry_delay` | `int` | `30000` | Maximum exponential backoff delay in milliseconds (clamped to `retry_base_delay`–`300000`). |
-| `retry_jitter_ratio` | `float` | `0.2` | Additive positive jitter ratio above the computed delay floor (clamped to `0.0`–`1.0`). |
-| `max_blocking_retry_delay` | `int` | `5000` | Maximum blocking sleep per `flush()` call in milliseconds before deferring remaining waits (clamped to `100`–`300000`). |
-| `rate_limit_fallback_delay` | `int` | `1000` | Minimum delay floor in milliseconds for HTTP `429` responses without a valid integer `Retry-After` header (clamped to `0`–`300000`). |
+| `max_retries` | `int` | `3` | Maximum retry attempts after the initial request (clamped to `0` to `10`). |
+| `max_elapsed_retry_time` | `int` | `30000` | Cumulative monotonic elapsed budget in milliseconds across all attempts and waits for a batch (clamped to `100` to `300000`). |
+| `retry_base_delay` | `int` | `100` | Initial exponential backoff delay in milliseconds (clamped to `10` to `30000`). |
+| `max_retry_delay` | `int` | `30000` | Maximum exponential backoff delay in milliseconds (clamped to `retry_base_delay` to `300000`). |
+| `retry_jitter_ratio` | `float` | `0.2` | Additive positive jitter ratio above the computed delay floor (clamped to `0.0` to `1.0`). |
+| `max_blocking_retry_delay` | `int` | `5000` | Maximum blocking sleep in milliseconds for each individual retry or cooldown wait before deferring the batch (clamped to `100` to `300000`). Cumulative retry time is bounded by `max_elapsed_retry_time`. |
+| `rate_limit_fallback_delay` | `int` | `1000` | Minimum delay floor in milliseconds for HTTP `429` responses without a valid integer `Retry-After` header (clamped to `0` to `300000`). |
 
 > **Removed in v3.0.0:** `respect_retry_after` and `maximum_backoff_duration` were removed. Passing them logs a warning; `Retry-After` delay-seconds headers are always honored, and `max_retry_delay` caps exponential backoff.
 
@@ -92,7 +92,7 @@ All options below are optional and can be passed in `$options` to `Rudder::init(
 
 - **HTTP Classification**:
   - `2xx`: Delivery succeeds.
-  - `3xx`, `400`, `401`, `403`, `404`, `415`, `422`, and single-event `413`: Terminal — not retried.
+  - `3xx`, `400`, `401`, `403`, `404`, `415`, `422`, and single-event `413`: Terminal (not retried).
   - Multi-event `413`: Splits the batch in half recursively without adding retry headers and drops single oversized items.
   - `429`: Retried within budget while honoring non-negative integer `Retry-After` (delay-seconds only; HTTP-date headers fall back to `rate_limit_fallback_delay` / backoff). Triggers an in-process cooldown scoped by `writeKey` and `data_plane_url`.
   - Unknown `4xx`, `5xx`, and network/timeout errors: Bounded retries with exponential backoff and positive jitter (`>= floor`).

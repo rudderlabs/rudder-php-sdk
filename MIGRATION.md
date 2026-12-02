@@ -20,17 +20,17 @@ For general setup and options, see [README.md](./README.md).
 
 All retry options are now validated and clamped to SDK-owned bounds in `Rudder\Retry\RetryConfig`:
 
-| Option | 2.x Behavior | 3.0 Default & Clamped Bounds | Notes |
-|:-------|:-------------|:-----------------------------|:------|
-| `max_retries` | Unbounded | `3` (`0`–`10`) | Maximum retries after the initial request attempt. |
-| `max_elapsed_retry_time` | *Not available* | `30000` (`100`–`300000` ms) | Total wall-clock elapsed budget per delivery lifecycle. |
-| `retry_base_delay` | `100` (unbounded) | `100` (`10`–`30000` ms) | Initial exponential backoff base delay. |
-| `max_retry_delay` | `30000` (unbounded) | `30000` (`retry_base_delay`–`300000` ms) | Caps exponential backoff; never shortens a server `Retry-After` floor. |
-| `retry_jitter_ratio` | `0.2` (symmetric/unbounded) | `0.2` (`0.0`–`1.0`) | Positive jitter only (`floor + floor * ratio * u`, where `u` in `[0, 1]`). |
-| `max_blocking_retry_delay` | *Not available* | `5000` (`100`–`300000` ms) | Maximum blocking sleep per `flush()` before returning with `RetryableLater` / `RateLimited`. |
-| `rate_limit_fallback_delay` | *Not available* | `1000` (`0`–`300000` ms) | Minimum delay floor when HTTP `429` lacks a valid integer `Retry-After`. |
-| `respect_retry_after` | Toggleable | **Removed** | Always honored; passing this option logs a warning (`error_log`). |
-| `maximum_backoff_duration` | Legacy alias/option | **Removed** | Replaced by `max_retry_delay`; passing this option logs a warning (`error_log`). |
+| Option | 2.x Default & Bounds | 3.0 Default & Clamped Bounds | Notes |
+|:-------|:---------------------|:-----------------------------|:------|
+| `max_retries` | `3` (`>= 0`, no upper bound) | `3` (`0` to `10`) | Maximum retries after the initial request attempt; values above `10` now clamp to `10`. |
+| `max_elapsed_retry_time` | *Not available* | `30000` (`100` to `300000` ms) | Cumulative monotonic elapsed budget across all attempts and waits for one batch delivery lifecycle. |
+| `retry_base_delay` | `100` (`>= 0`, no upper bound) | `100` (`10` to `30000` ms) | Initial exponential backoff base delay; minimum rises from `0` to `10` ms and values above `30000` clamp to `30000`. |
+| `max_retry_delay` | `30000` (`>= 0`, no upper bound) | `30000` (`retry_base_delay` to `300000` ms) | Caps exponential backoff (`>= retry_base_delay`); never shortens a server `Retry-After` floor. |
+| `retry_jitter_ratio` | `0.2` (`0.0` to `1.0`, positive additive) | `0.2` (`0.0` to `1.0`, positive additive) | Adds jitter above the delay floor (`floor + floor * ratio * u`, `u` in `[0, 1]`); non-finite `NAN` values clamp to `0.0`. |
+| `max_blocking_retry_delay` | *Not available* | `5000` (`100` to `300000` ms) | Maximum blocking sleep for each individual retry or cooldown wait before deferring with `RetryableLater` or `RateLimited`. |
+| `rate_limit_fallback_delay` | *Not available* | `1000` (`0` to `300000` ms) | Minimum delay floor when HTTP `429` lacks a valid integer `Retry-After`. |
+| `respect_retry_after` | `true` (`bool`, delay-seconds or HTTP-date) | **Removed** | Delay-seconds `Retry-After` is always honored; passing this option logs a warning (`error_log`). |
+| `maximum_backoff_duration` | `30000` (`>= 0`, no upper bound) | **Removed** | Replaced by `max_retry_delay`; passing this option logs a warning (`error_log`). |
 
 ### Configuration Before and After
 
@@ -74,9 +74,9 @@ Rudder::init('YOUR_WRITE_KEY', [
    - HTTP-date values, negative numbers, decimals, and unparseable values are ignored; the SDK falls back to `rate_limit_fallback_delay` / exponential backoff.
    - Server `Retry-After` delays are never shortened below the requested floor (`max(backoff, retryAfter)`).
 3. **Elapsed & Blocking Budgets**:
-   - Attempt timeouts (`CURLOPT_TIMEOUT_MS`, `CURLOPT_CONNECTTIMEOUT_MS`, and socket stream timeouts) are clamped to remaining `max_elapsed_retry_time`.
-   - If the next wait exceeds `max_blocking_retry_delay`, `flush()` stops blocking instead of sleeping longer than allowed, preserves the deferred batch in memory, and sets the last delivery outcome to `RateLimited` or `RetryableLater`.
-   - If the next wait or remaining budget cannot complete inside `max_elapsed_retry_time`, retrying stops with `RetryExhausted`.
+   - Attempt timeouts (`CURLOPT_TIMEOUT_MS`, `CURLOPT_CONNECTTIMEOUT_MS`, and socket stream timeouts) are clamped to the batch's remaining `max_elapsed_retry_time`, and deferred batches retain the deadline established on their first HTTP attempt.
+   - `max_blocking_retry_delay` limits each individual retry or cooldown sleep (not cumulative sleep across `flush()`). When a single wait exceeds `max_blocking_retry_delay`, `flush()` stops blocking, preserves the deferred batch in memory, and sets the last delivery outcome to `RateLimited` or `RetryableLater`.
+   - `max_elapsed_retry_time` bounds cumulative elapsed time across a batch's delivery lifecycle. If a wait or retry attempt cannot complete before that deadline, retrying stops with `RetryExhausted`.
 4. **In-Process `429` Cooldown**:
    - HTTP `429` records an in-process cooldown keyed by `writeKey` + `data_plane_url`.
    - Follow-up calls during an active cooldown beyond `max_blocking_retry_delay` return `false` (`RateLimited`, `attempts = 0`) without issuing extra HTTP requests or advancing attempt counters.
