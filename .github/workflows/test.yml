@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        php-version: ['8.2', '8.3', '8.4', '8.5']
+        php-version: ['8.3', '8.4', '8.5']
     permissions:
       contents: read
 
@@ -35,7 +35,7 @@ jobs:
           persist-credentials: false
 
       - name: Check release workflow contract
-        if: matrix.php-version == '8.2'
+        if: matrix.php-version == '8.3'
         run: |
           python3 -m venv "$RUNNER_TEMP/release-workflow-tests"
           "$RUNNER_TEMP/release-workflow-tests/bin/pip" install 'PyYAML==6.0.3'
@@ -85,7 +85,7 @@ jobs:
           composer validate
 
       - name: Audit locked dependencies
-        if: matrix.php-version == '8.2'
+        if: matrix.php-version == '8.3'
         run: |
           composer audit --locked
 
@@ -97,7 +97,7 @@ jobs:
             build/logs
 
       - name: SonarQube Scan
-        if: matrix.php-version == '8.2'
+        if: matrix.php-version == '8.3'
         uses: SonarSource/sonarqube-scan-action@299e4b793aaa83bf2aba7c9c14bedbb485688ec4 # v7.1.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
