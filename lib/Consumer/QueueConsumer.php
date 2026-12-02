@@ -74,7 +74,13 @@ abstract class QueueConsumer extends Consumer
         parent::__construct($secret, $options);
 
         if (isset($options['max_queue_size'])) {
-            $this->max_queue_size = $options['max_queue_size'];
+            $maxQueueSize = $this->parsePositiveIntOption($options['max_queue_size']);
+            if ($maxQueueSize === null) {
+                $msg = 'Max queue size must be a positive integer';
+                error_log('[Analytics][' . $this->type . '] ' . $msg);
+            } else {
+                $this->max_queue_size = $maxQueueSize;
+            }
         }
 
         if (isset($options['max_queue_size_bytes'])) {
@@ -338,7 +344,10 @@ abstract class QueueConsumer extends Consumer
     {
         $count = count($this->queue) + $this->deferredItemCount();
 
-        if ($count > $this->max_queue_size) {
+        if ($count >= $this->max_queue_size) {
+            $msg = sprintf('Queue size limit of %d items reached', $this->max_queue_size);
+            $this->recordQueueFull($msg);
+
             return false;
         }
 
@@ -371,7 +380,7 @@ abstract class QueueConsumer extends Consumer
         $prospectiveQueue[] = $item;
         if (strlen(serialize($prospectiveQueue)) >= $this->max_queue_size_bytes) {
             $msg = sprintf('Queue size is larger than %d bytes', $this->max_queue_size_bytes);
-            error_log('[Analytics][' . $this->type . '] ' . $msg);
+            $this->recordQueueFull($msg);
 
             return false;
         }
@@ -1170,5 +1179,22 @@ abstract class QueueConsumer extends Consumer
         }
 
         return $parsed;
+    }
+
+    private function recordQueueFull(string $message): void
+    {
+        $this->lastDeliveryOutcome = new DeliveryOutcome(
+            DeliveryOutcomeKind::QueueFull,
+            'queue-full',
+            null,
+            0,
+            0
+        );
+
+        if (!$this->debug()) {
+            error_log('[Analytics][' . $this->type . '] ' . $message);
+        }
+
+        $this->handleError(0, $message);
     }
 }

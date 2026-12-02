@@ -14,4 +14,5 @@ enum DeliveryOutcomeKind: string
     case RetryExhausted = 'retry_exhausted';
     case RateLimited = 'rate_limited';
     case RetryableLater = 'retryable_later';
+    case QueueFull = 'queue_full';
 }
