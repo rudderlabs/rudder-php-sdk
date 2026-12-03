@@ -1,13 +1,19 @@
+COMPOSER := $(shell command -v composer 2>/dev/null)
+ifeq ($(COMPOSER),)
+COMPOSER_BIN = php ./composer.phar
+COMPOSER_DEP = composer.phar
+else
+COMPOSER_BIN = $(COMPOSER)
+COMPOSER_DEP =
+endif
+
 bootstrap:
 	scripts/bootstrap.sh
 
 dependencies: vendor
 
-vendor: composer.phar
-	@php ./composer.phar install
-	@php ./composer.phar require overtrue/phplint --dev;
-	@php ./composer.phar require squizlabs/php_codesniffer --dev;
-	@php ./composer.phar require dealerdirect/phpcodesniffer-composer-installer --dev;
+vendor: $(COMPOSER_DEP)
+	@$(COMPOSER_BIN) install
 
 composer.phar:
 	@curl -sS https://getcomposer.org/installer | php
@@ -25,7 +31,7 @@ tests: dependencies
 		echo "No coverage driver (pcov or Xdebug): running the tests without the coverage check."; \
 		vendor/bin/phpunit --colors --no-coverage --log-junit=build/logs/execution-result.xml; \
 	fi
-	@php ./composer.phar validate
+	@$(COMPOSER_BIN) validate
 
 lint: dependencies
 	@./vendor/bin/phplint;
@@ -33,7 +39,7 @@ lint: dependencies
 
 lint-ci: dependencies
 	@mkdir -p build/logs
-	@./vendor/bin/phplint --format=junit -o build/logs/phplint.xml;
+	@./vendor/bin/phplint --log-junit=build/logs/phplint.xml;
 	@./vendor/bin/phpcs --report=checkstyle --report-file=build/logs/phpcs.xml;
 
 release:
