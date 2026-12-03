@@ -4,10 +4,22 @@ declare(strict_types=1);
 
 namespace Rudder\Consumer;
 
+use Rudder\Retry\TransportResult;
+
 class Socket extends QueueConsumer
 {
     protected string $type = 'Socket';
-    private bool $socket_failed = false;
+    private int $currentAttemptTimeoutMs = 0;
+    private int $attemptBudgetUs = 0;
+
+    /**
+     * @var array{0:int,1:int}|null
+     */
+    private ?array $attemptOriginHrtime = null;
+
+    private bool $forceFreshSocket = false;
+    private int $lastSocketErrno = 0;
+    private string $lastSocketErrstr = '';
 
     /**
      * Creates a new socket consumer for dispatching async requests immediately.
@@ -33,21 +45,7 @@ class Socket extends QueueConsumer
 
     public function flushBatch($batch): bool
     {
-        $socket = $this->createSocket();
-
-        if (!$socket) {
-            return false;
-        }
-
-        $payload = $this->payload($batch);
-        $payload = json_encode($payload);
-
-        $body = $this->createBody($this->host, $payload);
-        if ($body === false) {
-            return false;
-        }
-
-        return $this->makeRequest($socket, $body);
+        return $this->deliverBatch($batch);
     }
 
     /**
@@ -57,195 +55,400 @@ class Socket extends QueueConsumer
      */
     protected function createSocket()
     {
-        if ($this->socket_failed) {
-            return false;
+        [$transport, $host, $port] = $this->resolveSocketTarget();
+        $configuredTimeout = (float)$this->options['timeout'];
+        $remainingSeconds = $this->attemptOriginHrtime !== null
+            ? ($this->remainingAttemptMicroseconds() / 1_000_000.0)
+            : ($this->currentAttemptTimeoutMs > 0 ? ($this->currentAttemptTimeoutMs / 1000.0) : $configuredTimeout);
+        $timeout = max(0.001, min($configuredTimeout, $remainingSeconds));
+
+        $errno = 0;
+        $errstr = '';
+
+        if ($this->forceFreshSocket) {
+            $socket = @fsockopen($transport . '://' . $host, $port, $errno, $errstr, $timeout);
+        } else {
+            $socket = @pfsockopen($transport . '://' . $host, $port, $errno, $errstr, $timeout);
         }
 
-        $protocol = $this->options['tls'] ? 'tls' : 'ssl';
-        $host = $this->host;
-        $port = 443;
-        $timeout = $this->options['timeout'];
-
-        // Open our socket to the API Server.
-        $socket = @pfsockopen(
-            $protocol . '://' . $host,
-            $port,
-            $errno,
-            $errstr,
-            $timeout
-        );
-
-        // If we couldn't open the socket, handle the error.
         if ($socket === false) {
-            $this->handleError($errno, $errstr);
-            $this->socket_failed = true;
+            $this->lastSocketErrno = (int)$errno;
+            $this->lastSocketErrstr = (string)$errstr;
+            $this->handleError($this->lastSocketErrno, $this->lastSocketErrstr);
         }
 
         return $socket;
     }
 
     /**
-     * Create the request body.
-     *
-     * @param string $host
-     * @param string $content
-     * @return string body
+     * @param array<int,mixed> $messages
+     * @param array<string,string> $retryHeaders
      */
-    private function createBody(string $host, string $content)
+    protected function sendHttpRequest(
+        array $messages,
+        string $wirePayload,
+        array $retryHeaders,
+        int $timeoutMs,
+        bool $forceFreshConnection = false
+    ): TransportResult {
+        $request = $this->createBody($messages, $wirePayload, $retryHeaders);
+        if ($request === false) {
+            return TransportResult::httpResponse(
+                413,
+                [],
+                'Payload size is larger than 512KB',
+                'Payload Too Large',
+                'Payload size is larger than 512KB'
+            );
+        }
+
+        $this->currentAttemptTimeoutMs = max(1, $timeoutMs);
+        $configuredTimeoutUs = max(1000, (int)round(((float)$this->options['timeout']) * 1_000_000));
+        $this->attemptBudgetUs = min($configuredTimeoutUs, $this->currentAttemptTimeoutMs * 1000);
+        /** @var array{0:int,1:int} $attemptOrigin */
+        $attemptOrigin = hrtime(false);
+        $this->attemptOriginHrtime = $attemptOrigin;
+        $this->forceFreshSocket = $forceFreshConnection;
+        $this->lastSocketErrno = 0;
+        $this->lastSocketErrstr = '';
+
+        try {
+            $socket = $this->createSocket();
+            if (!$socket) {
+                $isTimeout = $this->lastSocketErrno === 110
+                    || stripos($this->lastSocketErrstr, 'timed out') !== false
+                    || $this->remainingAttemptMicroseconds() <= 0;
+
+                return TransportResult::transportFailure(
+                    $this->lastSocketErrno,
+                    $this->lastSocketErrstr !== '' ? $this->lastSocketErrstr : 'Failed to open socket.',
+                    $isTimeout,
+                    true
+                );
+            }
+
+            $writeResult = $this->writeRequest($socket, $request);
+            if ($writeResult !== null) {
+                fclose($socket);
+
+                return $writeResult;
+            }
+
+            $response = $this->readHttpResponse($socket);
+            fclose($socket);
+
+            return $response;
+        } finally {
+            $this->attemptOriginHrtime = null;
+            $this->attemptBudgetUs = 0;
+        }
+    }
+
+    /**
+     * Create the raw HTTP/1.1 request payload.
+     *
+     * @param array<int,mixed> $messages
+     * @param array<string,string> $retryHeaders
+     * @return string|false
+     */
+    private function createBody(array $messages, string $wirePayload, array $retryHeaders)
     {
-        $req = "POST /v1/batch HTTP/1.1\r\n";
-        $req .= 'Host: ' . $host . "\r\n";
-        $req .= "Content-Type: application/json\r\n";
+        $path = $this->resolveBatchPath();
+        $req = "POST {$path} HTTP/1.1\r\n";
+        $req .= 'Host: ' . $this->resolveHostHeader() . "\r\n";
         $req .= 'Authorization: Basic ' . base64_encode($this->secret . ':') . "\r\n";
         $req .= "Accept: application/json\r\n";
 
-        // Send user agent in the form of {library_name}/{library_version} as per RFC 7231.
-        $content_json = json_decode($content, true);
-        $isSingleEventBatch = count($content_json['batch']) === 1;
-        $library = $content_json['batch'][0]['context']['library'];
-        $libName = $library['name'];
-        $libVersion = $library['version'];
-        $req .= "User-Agent: $libName/$libVersion\r\n";
-
-        // Add AnonymousId request header as required from server in order to retain event ordering
-        if ($isSingleEventBatch) {
-            $anonymousIdRequestHeader = '';
-            if (!empty($content_json['batch'][0]['userId'])) {
-                $anonymousIdRequestHeader = $content_json['batch'][0]['userId'];
-            } elseif (!empty($content_json['batch'][0]['anonymousId'])) {
-                $anonymousIdRequestHeader = $content_json['batch'][0]['anonymousId'];
-            }
-
-            if (!empty($anonymousIdRequestHeader)) {
-                $encodedAnonymousId = base64_encode($anonymousIdRequestHeader);
-                $req .= "AnonymousId: $encodedAnonymousId\r\n";
-            }
+        foreach ($this->buildRequestHeaders($messages, $retryHeaders) as $headerLine) {
+            $req .= $headerLine . "\r\n";
         }
 
-        // Compress content if compress_request is true
-        if ($this->compress_request) {
-            $content = gzencode($content);
-
-            $req .= "Content-Encoding: gzip\r\n";
+        if ($this->forceFreshSocket) {
+            $req .= "Connection: close\r\n";
         }
 
-        $req .= 'Content-length: ' . strlen($content) . "\r\n";
+        $req .= 'Content-length: ' . strlen($wirePayload) . "\r\n";
         $req .= "\r\n";
-        $req .= $content;
+        $req .= $wirePayload;
 
         // Verify payload size is below 512KB
         if (strlen($req) >= 500 * 1024) {
             $msg = 'Payload size is larger than 512KB';
-            /** @noinspection ForgottenDebugOutputInspection */
             error_log('[Analytics][' . $this->type . '] ' . $msg);
 
             return false;
         }
 
-//      Uncomment for local debugging
-//        var_dump('===============================================');
-//        var_dump($req);
-//        var_dump('===============================================');
-
         return $req;
     }
 
     /**
-     * Attempt to write the request to the socket, wait for response if debug
-     * mode is enabled.
-     *
-     * @param resource|false $socket the handle for the socket
-     * @param string $req request body
-     * @return bool
+     * @param resource $socket
      */
-    private function makeRequest($socket, string $req): bool
+    private function writeRequest($socket, string $request): ?TransportResult
     {
-        $bytes_total = strlen($req);
-        $retries = 0;
+        $bytesTotal = strlen($request);
+        $bytesWritten = 0;
 
+        while ($bytesWritten < $bytesTotal) {
+            if (!$this->applyRemainingStreamTimeout($socket)) {
+                $message = 'Socket timed out writing request.';
+                $this->handleError(110, $message);
+
+                return TransportResult::transportFailure(110, $message, true, true);
+            }
+
+            $written = @fwrite($socket, substr($request, $bytesWritten));
+            if ($written === false || $written === 0) {
+                $meta = stream_get_meta_data($socket);
+                $timedOut = (bool)($meta['timed_out'] ?? false) || $this->remainingAttemptMicroseconds() <= 0;
+                $message = $timedOut ? 'Socket timed out writing request.' : 'Failed to write to socket.';
+                $this->handleError($timedOut ? 110 : 13, $message);
+
+                return TransportResult::transportFailure($timedOut ? 110 : 13, $message, $timedOut, true);
+            }
+
+            $bytesWritten += $written;
+        }
+
+        return null;
+    }
+
+    /**
+     * Read HTTP status line, headers, and bounded response body after headers arrive.
+     *
+     * @param resource $socket
+     */
+    private function readHttpResponse($socket): TransportResult
+    {
         while (true) {
-            $bytes_written = 0;
-            $closed = false;
-            $res = [
-                'status'  => 0,
-                'message' => '',
-                'headers' => [],
-            ];
+            if (!$this->applyRemainingStreamTimeout($socket)) {
+                return TransportResult::transportFailure(110, 'Socket timed out reading response headers.', true);
+            }
 
-            // Send request to server
-            while (!$closed && $bytes_written < $bytes_total) {
-                $written = @fwrite($socket, substr($req, $bytes_written));
-                if ($written === false) {
-                    $this->handleError(13, 'Failed to write to socket.');
-                    $closed = true;
-                } else {
-                    $bytes_written += $written;
+            $statusLine = @fgets($socket, 8192);
+            if ($statusLine === false || !str_ends_with($statusLine, "\n")) {
+                $meta = stream_get_meta_data($socket);
+                $timedOut = (bool)($meta['timed_out'] ?? false)
+                    || ($statusLine === false && $this->remainingAttemptMicroseconds() <= 0);
+                if ($statusLine === false || $timedOut) {
+                    $message = $timedOut
+                        ? 'Socket timed out reading response headers.'
+                        : 'Failed to read response headers from socket.';
+
+                    return TransportResult::transportFailure($timedOut ? 110 : 13, $message, $timedOut);
                 }
             }
 
-            // Get response for request
-            $statusCode = 0;
-
-            if (!$closed) {
-                $response = fread($socket, 2048);
-                $res = self::parseResponse(is_string($response) ? $response : '');
-                $statusCode = (int)$res['status'];
-            }
-            fclose($socket);
-
-            // If status code is successful, return true
-            if ($this->isSuccessStatusCode($statusCode)) {
-                return true;
-            }
-
-            if ($this->canRetryStatusCode($statusCode, $retries)) {
-                $retries++;
-                usleep($this->retryDelayInMicroseconds($retries, $res['headers']));
-                $socket = $this->createSocket();
-                if (!$socket) {
-                    return false;
-                }
-
+            $trimmedStatus = rtrim($statusLine, "\r\n");
+            if ($trimmedStatus === '') {
                 continue;
             }
 
-            $this->handleError((int)$res['status'], $res['message']);
+            if (preg_match('#^HTTP/\d+(?:\.\d+)?\s+(\d{3})(?:\s+(.*))?$#i', $trimmedStatus, $matches) !== 1) {
+                return TransportResult::transportFailure(13, 'Malformed HTTP status line from socket.', false);
+            }
 
-            return false;
+            $statusCode = (int)$matches[1];
+            $statusReason = isset($matches[2]) ? trim($matches[2]) : '';
+            $headers = [];
+            $headersTerminated = false;
+            $headerReadTimedOut = false;
+
+            while (true) {
+                if (!$this->applyRemainingStreamTimeout($socket)) {
+                    $headerReadTimedOut = true;
+                    break;
+                }
+
+                $headerLine = @fgets($socket, 8192);
+                if ($headerLine === false) {
+                    break;
+                }
+
+                if (!str_ends_with($headerLine, "\n")) {
+                    $meta = stream_get_meta_data($socket);
+                    if ((bool)($meta['timed_out'] ?? false)) {
+                        $headerReadTimedOut = true;
+                        break;
+                    }
+                }
+
+                if (rtrim($headerLine, "\r\n") === '') {
+                    $headersTerminated = true;
+                    break;
+                }
+
+                $headerParts = explode(':', $headerLine, 2);
+                if (count($headerParts) === 2) {
+                    $headers[strtolower(trim($headerParts[0]))] = trim($headerParts[1]);
+                }
+            }
+
+            if (!$headersTerminated) {
+                $meta = stream_get_meta_data($socket);
+                $timedOut = $headerReadTimedOut
+                    || (bool)($meta['timed_out'] ?? false)
+                    || $this->remainingAttemptMicroseconds() <= 0;
+                $message = $timedOut
+                    ? 'Socket timed out reading response headers.'
+                    : 'Connection closed before HTTP headers completed.';
+
+                return TransportResult::transportFailure($timedOut ? 110 : 13, $message, $timedOut);
+            }
+
+            if ($statusCode >= 100 && $statusCode < 200) {
+                continue;
+            }
+
+            break;
+        }
+
+        $body = $this->readResponseBody($socket, $statusCode, $headers);
+        $errorMessage = $statusReason !== '' ? $statusReason : $body;
+
+        return TransportResult::httpResponse($statusCode, $headers, $body, $statusReason, $errorMessage);
+    }
+
+    /**
+     * @param resource $socket
+     * @param array<string,string> $headers
+     */
+    private function readResponseBody($socket, int $statusCode, array $headers): string
+    {
+        if ($statusCode === 204 || $statusCode === 304) {
+            return '';
+        }
+
+        $maxBodyBytes = 65536;
+        $body = '';
+
+        if (isset($headers['content-length']) && preg_match('/^\d+$/', $headers['content-length']) === 1) {
+            $remaining = min((int)$headers['content-length'], $maxBodyBytes);
+            while ($remaining > 0 && !feof($socket)) {
+                if (!$this->applyRemainingStreamTimeout($socket)) {
+                    $this->logBodyReadTimeout($statusCode);
+                    break;
+                }
+
+                $chunk = @fread($socket, $remaining);
+                if ($chunk === false || $chunk === '') {
+                    $meta = stream_get_meta_data($socket);
+                    if ((bool)($meta['timed_out'] ?? false)) {
+                        $this->logBodyReadTimeout($statusCode);
+                    }
+                    break;
+                }
+                $body .= $chunk;
+                $remaining -= strlen($chunk);
+            }
+
+            return $body;
+        }
+
+        if (isset($headers['connection']) && strtolower($headers['connection']) === 'close') {
+            while (strlen($body) < $maxBodyBytes && !feof($socket)) {
+                if (!$this->applyRemainingStreamTimeout($socket)) {
+                    $this->logBodyReadTimeout($statusCode);
+                    break;
+                }
+
+                $chunk = @fread($socket, min(8192, $maxBodyBytes - strlen($body)));
+                if ($chunk === false || $chunk === '') {
+                    $meta = stream_get_meta_data($socket);
+                    if ((bool)($meta['timed_out'] ?? false)) {
+                        $this->logBodyReadTimeout($statusCode);
+                    }
+                    break;
+                }
+                $body .= $chunk;
+            }
+        }
+
+        return $body;
+    }
+
+    private function logBodyReadTimeout(int $statusCode): void
+    {
+        if ($this->debug()) {
+            error_log(sprintf('[Analytics][%s] Body read timed out after HTTP %d.', $this->type, $statusCode));
         }
     }
 
     /**
-     * Parse our response from the server, check header and body.
-     * @param string $res
-     * @return array
-     *     string $status HTTP code, e.g. "200"
-     *     string $message JSON response from the api
+     * @param resource $socket
      */
-    private static function parseResponse(string $res): array
+    private function applyRemainingStreamTimeout($socket): bool
     {
-        $responseParts = explode("\r\n\r\n", $res, 2);
-        $headerBlock = $responseParts[0] ?? '';
-        $headerLines = preg_split('/\r\n|\n|\r/', $headerBlock) ?: [];
-        $first = array_shift($headerLines) ?? '';
-
-        // Response comes back as HTTP/1.1 200 OK
-        // Final line contains HTTP response.
-        $statusParts = explode(' ', $first, 3);
-        $status = $statusParts[1] ?? 0;
-        $message = $statusParts[2] ?? '';
-        $headers = [];
-        foreach ($headerLines as $headerLine) {
-            $headerParts = explode(':', $headerLine, 2);
-            if (count($headerParts) === 2) {
-                $headers[strtolower(trim($headerParts[0]))] = trim($headerParts[1]);
-            }
+        $remainingUs = $this->remainingAttemptMicroseconds();
+        if ($remainingUs <= 0) {
+            return false;
         }
 
-        return [
-            'status'  => $status ?? null,
-            'message' => $message,
-            'headers' => $headers,
-        ];
+        return stream_set_timeout(
+            $socket,
+            intdiv($remainingUs, 1_000_000),
+            $remainingUs % 1_000_000
+        );
+    }
+
+    private function remainingAttemptMicroseconds(): int
+    {
+        if ($this->attemptOriginHrtime === null) {
+            return max(1, $this->currentAttemptTimeoutMs) * 1000;
+        }
+
+        /** @var array{0:int,1:int} $now */
+        $now = hrtime(false);
+        $deltaSec = $now[0] - $this->attemptOriginHrtime[0];
+        $deltaNano = $now[1] - $this->attemptOriginHrtime[1];
+        if ($deltaNano < 0) {
+            $deltaSec--;
+            $deltaNano += 1_000_000_000;
+        }
+
+        if ($deltaSec > 600) {
+            return 0;
+        }
+
+        $elapsedUs = ($deltaSec * 1_000_000) + intdiv($deltaNano, 1000);
+
+        return $this->attemptBudgetUs - $elapsedUs;
+    }
+
+    /**
+     * @return array{0:string,1:string,2:int}
+     */
+    private function resolveSocketTarget(): array
+    {
+        $parts = parse_url($this->protocol . $this->host);
+        $scheme = strtolower((string)($parts['scheme'] ?? ($this->protocol === 'http://' ? 'http' : 'https')));
+        $host = $parts['host'] ?? $this->host;
+
+        if ($scheme === 'http') {
+            return ['tcp', $host, (int)($parts['port'] ?? 80)];
+        }
+
+        $transport = $this->options['tls'] ? 'tls' : 'ssl';
+
+        return [$transport, $host, (int)($parts['port'] ?? 443)];
+    }
+
+    private function resolveHostHeader(): string
+    {
+        $parts = parse_url($this->protocol . $this->host);
+        if (!isset($parts['host'])) {
+            return $this->host;
+        }
+
+        return isset($parts['port']) ? $parts['host'] . ':' . $parts['port'] : $parts['host'];
+    }
+
+    private function resolveBatchPath(): string
+    {
+        $parts = parse_url($this->protocol . $this->host);
+        $basePath = isset($parts['path']) ? rtrim($parts['path'], '/') : '';
+
+        return $basePath . '/v1/batch';
     }
 }

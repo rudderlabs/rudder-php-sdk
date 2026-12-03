@@ -95,7 +95,7 @@ class Client
         }
         $msg['timestamp'] = $this->formatTime((int)$msg['timestamp']);
 
-        if (!isset($msg['messageId'])) {
+        if (!isset($msg['messageId']) || !is_string($msg['messageId']) || trim($msg['messageId']) === '') {
             $msg['messageId'] = self::messageId();
         }
 
@@ -267,5 +267,13 @@ class Client
     public function getConsumer(): Consumer
     {
         return $this->consumer;
+    }
+
+    /**
+     * Return the outcome of the most recent delivery attempt or flush cycle.
+     */
+    public function getLastDeliveryOutcome(): ?DeliveryOutcome
+    {
+        return $this->consumer->getLastDeliveryOutcome();
     }
 }

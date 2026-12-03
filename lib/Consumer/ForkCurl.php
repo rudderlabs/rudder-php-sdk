@@ -4,6 +4,10 @@ declare(strict_types=1);
 
 namespace Rudder\Consumer;
 
+/**
+ * @deprecated Deprecated in 3.0.0 because background curl execution cannot satisfy the full
+ * RudderStack HTTP retry specification. Use the "lib_curl" consumer instead.
+ */
 class ForkCurl extends QueueConsumer
 {
     protected string $type = 'ForkCurl';
@@ -11,8 +15,13 @@ class ForkCurl extends QueueConsumer
     /**
      * Make an async request to our API. Fork a curl process, immediately send
      * to the API. If debug is enabled, we wait for the response.
+     *
+     * In background mode the shell exit status only confirms that curl started,
+     * so the delivered item count does not change. In debug mode the count
+     * changes only when the response status is 2xx.
+     *
      * @param array $messages array of all the messages to send
-     * @return bool whether the request succeeded
+     * @return bool whether the request succeeded, or in background mode whether curl started
      */
     public function flushBatch(array $messages): bool
     {
@@ -28,8 +37,9 @@ class ForkCurl extends QueueConsumer
         $url = $this->protocol . $this->host . $path;
 
         $retryMaxTime = $this->retryMaxTimeSeconds();
+        $maxRetries = $this->retryConfig->maxRetries;
         $cmd = 'curl --fail'
-            . " --retry $this->maxRetries"
+            . " --retry $maxRetries"
             . ' --retry-delay 0'
             . " --retry-max-time $retryMaxTime"
             . " -u $secret: -X POST -H 'Content-Type: application/json'";
@@ -85,29 +95,40 @@ class ForkCurl extends QueueConsumer
             }
         }
 
-        if (!$this->debug()) {
+        $waitForResponse = $this->debug();
+        if ($waitForResponse) {
+            // Print only the final HTTP status code so the response can confirm delivery.
+            $cmd .= " --silent --show-error --output /dev/null --write-out '%{http_code}'";
+        } else {
             $cmd .= ' > /dev/null 2>&1 &';
         }
 
+        $output = [];
         exec($cmd, $output, $exit);
-
-//            Uncomment for local debugging
-//            var_dump('===============================================');
-//            var_dump("Request body:\n");
-//            var_dump(json_encode($body));
-//            var_dump("\nRequest command: " . json_encode($cmd));
-//            var_dump("\nExit code: " . $exit);
-//            var_dump('===============================================');
-
-        if ($exit !== 0) {
-            $output = implode(PHP_EOL, $output);
-            $this->handleError($exit, $output);
-        }
 
         if ($tmpfname !== '') {
             unlink($tmpfname);
         }
 
-        return $exit === 0;
+        if ($exit !== 0) {
+            $this->handleError($exit, implode(PHP_EOL, $output));
+
+            return false;
+        }
+
+        if (!$waitForResponse) {
+            return true;
+        }
+
+        $statusCode = (int)trim((string)end($output));
+        if (!$this->isSuccessStatusCode($statusCode)) {
+            $this->handleError($statusCode, "Unexpected HTTP status code $statusCode");
+
+            return false;
+        }
+
+        $this->recordDeliveredMessages($messages);
+
+        return true;
     }
 }
