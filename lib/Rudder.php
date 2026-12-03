@@ -276,6 +276,16 @@ class Rudder
     }
 
     /**
+     * Validate and normalize a data plane URL against the SSL setting.
+     *
+     * @throws RudderException
+     */
+    public static function validateDataPlaneUrl(string $data_plane_url, bool $ssl = true): string
+    {
+        return self::handleSSL($data_plane_url, $ssl);
+    }
+
+    /**
      *
      * Rudder
      * checks the dataplane url format only is ssl key is present

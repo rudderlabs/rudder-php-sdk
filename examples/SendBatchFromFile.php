@@ -53,15 +53,10 @@ foreach (['consumer', 'flush_at', 'max_retries', 'max_elapsed_retry_time', 'max_
 }
 
 try {
-    Rudder::init($args['secret'], $initOptions);
+    Rudder::validateDataPlaneUrl((string)$args['data_plane_url'], $initOptions['ssl']);
 } catch (RudderException $e) {
     fwrite(STDERR, $e->getMessage() . "\n");
     exit(1);
-}
-
-$consumer = Rudder::getConsumer();
-if ($consumer instanceof QueueConsumer) {
-    $consumer->trackDeliveredMessageIds();
 }
 
 $file = $args['file'];
@@ -86,6 +81,19 @@ $originalPerms = fileperms($old) & 0777;
 if (!rename($old, $file)) {
     print("error renaming from $old to $file\n");
     exit(1);
+}
+
+try {
+    Rudder::init($args['secret'], $initOptions);
+} catch (RudderException $e) {
+    @rename($file, $old);
+    fwrite(STDERR, $e->getMessage() . "\n");
+    exit(1);
+}
+
+$consumer = Rudder::getConsumer();
+if ($consumer instanceof QueueConsumer) {
+    $consumer->trackDeliveredMessageIds();
 }
 
 $contents = @file_get_contents($file);

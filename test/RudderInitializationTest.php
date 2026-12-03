@@ -187,4 +187,57 @@ class RudderInitializationTest extends TestCase
             @rmdir($tmpDir);
         }
     }
+
+    public function testSendBatchFromFilePreservesOutputWhenFileConsumerTargetsDefaultLog(): void
+    {
+        $tmpDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rudder-sendbatch-file-' . uniqid('', true);
+        self::assertTrue(mkdir($tmpDir, 0755, true));
+        $defaultLog = $tmpDir . DIRECTORY_SEPARATOR . 'analytics.log';
+        $eventLine = json_encode([
+            'type' => 'track',
+            'userId' => 'user-file-1',
+            'event' => 'Preserve Default Log',
+            'timestamp' => '2026-12-03T00:00:00Z',
+        ]) . "\n";
+        file_put_contents($defaultLog, $eventLine);
+
+        $script = __DIR__ . '/../examples/SendBatchFromFile.php';
+        $cmd = [
+            PHP_BINARY,
+            '-d',
+            'sys_temp_dir=' . $tmpDir,
+            $script,
+            '--secret',
+            'test-secret',
+            '--data_plane_url',
+            'https://dataplane.test',
+            '--consumer',
+            'file',
+            '--file',
+            $defaultLog,
+        ];
+
+        try {
+            $descriptors = [
+                1 => ['pipe', 'w'],
+                2 => ['pipe', 'w'],
+            ];
+            $proc = proc_open($cmd, $descriptors, $pipes);
+            self::assertIsResource($proc);
+            $stdout = stream_get_contents($pipes[1]);
+            $stderr = stream_get_contents($pipes[2]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            $exitCode = proc_close($proc);
+
+            self::assertSame(0, $exitCode, "Expected exit code 0 (stdout=$stdout stderr=$stderr)");
+            self::assertFileExists($defaultLog, 'Default analytics.log output must survive rotation');
+            self::assertStringContainsString('Preserve Default Log', (string)file_get_contents($defaultLog));
+        } finally {
+            foreach (glob($tmpDir . DIRECTORY_SEPARATOR . '*') ?: [] as $path) {
+                @unlink($path);
+            }
+            @rmdir($tmpDir);
+        }
+    }
 }
