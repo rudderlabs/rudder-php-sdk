@@ -24,15 +24,20 @@ class Rudder
     {
         self::assert($writeKey, 'Rudder::init() requires write key');
 
+        $requiresDataPlaneUrl = self::consumerRequiresDataPlaneUrl($options['consumer'] ?? 'lib_curl');
         $hasDataPlaneUrl = array_key_exists('data_plane_url', $options);
         $hasHost = array_key_exists('host', $options);
 
-        if ($hasHost) {
+        if ($hasHost && ($requiresDataPlaneUrl || $options['host'] !== null)) {
             $msg = 'WARNING: host option to be deprecated soon, please use new option data_plane_url';
             error_log('[Analytics] ' . $msg);
         }
 
-        if ($hasDataPlaneUrl || $hasHost) {
+        if ($requiresDataPlaneUrl) {
+            if (!$hasDataPlaneUrl && !$hasHost) {
+                throw new RudderException("Rudder::init() requires a non-empty 'data_plane_url' option");
+            }
+
             $rawDataPlaneUrl = $hasDataPlaneUrl ? $options['data_plane_url'] : $options['host'];
             if (!is_string($rawDataPlaneUrl) || trim($rawDataPlaneUrl) === '') {
                 throw new RudderException("Rudder::init() requires a non-empty 'data_plane_url' option");
@@ -41,8 +46,20 @@ class Rudder
             $dataPlaneUrl = self::handleSSL(trim($rawDataPlaneUrl), (bool)($options['ssl'] ?? true));
             $options['data_plane_url'] = $dataPlaneUrl;
             $options['host'] = $dataPlaneUrl;
-        } elseif (self::consumerRequiresDataPlaneUrl($options['consumer'] ?? 'lib_curl')) {
-            throw new RudderException("Rudder::init() requires a non-empty 'data_plane_url' option");
+        } elseif (
+            ($hasDataPlaneUrl && $options['data_plane_url'] !== null)
+            || ($hasHost && $options['host'] !== null)
+        ) {
+            $rawDataPlaneUrl = ($hasDataPlaneUrl && $options['data_plane_url'] !== null)
+                ? $options['data_plane_url']
+                : $options['host'];
+            if (!is_string($rawDataPlaneUrl) || trim($rawDataPlaneUrl) === '') {
+                throw new RudderException("Rudder::init() requires a non-empty 'data_plane_url' option");
+            }
+
+            $dataPlaneUrl = self::handleSSL(trim($rawDataPlaneUrl), (bool)($options['ssl'] ?? true));
+            $options['data_plane_url'] = $dataPlaneUrl;
+            $options['host'] = $dataPlaneUrl;
         }
 
         self::$client = new Client($writeKey, $options);
@@ -269,18 +286,26 @@ class Rudder
      */
     private static function handleSSL(string $data_plane_url, bool $ssl): string
     {
-        $urlComponentArray = parse_url($data_plane_url);
-
-        if (!(isset($urlComponentArray['scheme']))) {
-            $data_plane_url = 'https://' . $data_plane_url ;
+        $trimmed = trim($data_plane_url);
+        if ($trimmed === '' || preg_match('(^https?://$)i', $trimmed) === 1) {
+            throw new RudderException("'data_plane_url' input is invalid");
         }
 
-        if (filter_var($data_plane_url, FILTER_VALIDATE_URL)) {
+        $urlComponentArray = parse_url($trimmed);
+        if (!is_array($urlComponentArray)) {
+            throw new RudderException("'data_plane_url' input is invalid");
+        }
+
+        if (!(isset($urlComponentArray['scheme']))) {
+            $trimmed = 'https://' . $trimmed;
+        }
+
+        if (filter_var($trimmed, FILTER_VALIDATE_URL)) {
             $protocol = 'https';
-            if (isset($ssl) && $ssl == false) {
+            if ($ssl === false) {
                 $protocol = 'http';
             }
-            $urlWithoutProtocol = self::handleUrl($data_plane_url, $protocol);
+            $urlWithoutProtocol = self::handleUrl($trimmed, $protocol);
             return $urlWithoutProtocol;
         } else {
             // log error

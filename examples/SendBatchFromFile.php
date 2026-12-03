@@ -7,6 +7,7 @@ use Rudder\Consumer\QueueConsumer;
 use Rudder\DeliveryOutcome;
 use Rudder\DeliveryOutcomeKind;
 use Rudder\Rudder;
+use Rudder\RudderException;
 
 /**
  * Require Composer autoloader.
@@ -16,13 +17,51 @@ require __DIR__ . '/../vendor/autoload.php';
 $args = parse($argv);
 
 if (!isset($args['secret'])) {
-    die('--secret must be given');
+    fwrite(STDERR, "--secret must be given\n");
+    exit(1);
 }
 if (!isset($args['data_plane_url']) || trim((string)$args['data_plane_url']) === '') {
-    die('--data_plane_url must be given');
+    fwrite(STDERR, "--data_plane_url must be given\n");
+    exit(1);
 }
 if (!isset($args['file'])) {
-    die('--file must be given');
+    fwrite(STDERR, "--file must be given\n");
+    exit(1);
+}
+
+$hadError = false;
+
+// Report each error. For queue consumers, the exit status depends on the final delivery
+// outcome, so an attempt that fails and then succeeds on retry does not fail the run.
+$error_handler = static function ($code, $msg) use (&$hadError): void {
+    $hadError = true;
+    fwrite(STDERR, "$code: $msg\n");
+};
+
+$initOptions = [
+    'ssl' => ($args['ssl'] ?? 'true') !== 'false',
+    'compress_request' => ($args['compress_request'] ?? 'true') !== 'false',
+    'data_plane_url' => $args['data_plane_url'],
+    'debug' => true,
+    'error_handler' => $error_handler,
+];
+
+foreach (['consumer', 'flush_at', 'max_retries', 'max_elapsed_retry_time', 'max_blocking_retry_delay'] as $optKey) {
+    if (isset($args[$optKey])) {
+        $initOptions[$optKey] = $optKey === 'consumer' ? $args[$optKey] : (int)$args[$optKey];
+    }
+}
+
+try {
+    Rudder::init($args['secret'], $initOptions);
+} catch (RudderException $e) {
+    fwrite(STDERR, $e->getMessage() . "\n");
+    exit(1);
+}
+
+$consumer = Rudder::getConsumer();
+if ($consumer instanceof QueueConsumer) {
+    $consumer->trackDeliveredMessageIds();
 }
 
 $file = $args['file'];
@@ -105,35 +144,6 @@ foreach ($lines as $rawLine) {
 }
 
 $total = count($records);
-$hadError = false;
-
-// Report each error. For queue consumers, the exit status depends on the final delivery
-// outcome, so an attempt that fails and then succeeds on retry does not fail the run.
-$error_handler = static function ($code, $msg) use (&$hadError): void {
-    $hadError = true;
-    fwrite(STDERR, "$code: $msg\n");
-};
-
-$initOptions = [
-    'ssl' => ($args['ssl'] ?? 'true') !== 'false',
-    'compress_request' => ($args['compress_request'] ?? 'true') !== 'false',
-    'data_plane_url' => $args['data_plane_url'],
-    'debug' => true,
-    'error_handler' => $error_handler,
-];
-
-foreach (['consumer', 'flush_at', 'max_retries', 'max_elapsed_retry_time', 'max_blocking_retry_delay'] as $optKey) {
-    if (isset($args[$optKey])) {
-        $initOptions[$optKey] = $optKey === 'consumer' ? $args[$optKey] : (int)$args[$optKey];
-    }
-}
-
-Rudder::init($args['secret'], $initOptions);
-
-$consumer = Rudder::getConsumer();
-if ($consumer instanceof QueueConsumer) {
-    $consumer->trackDeliveredMessageIds();
-}
 
 $currentBatch = [];
 $nextIndex = 0;

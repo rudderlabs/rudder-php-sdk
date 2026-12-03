@@ -70,27 +70,121 @@ class RudderInitializationTest extends TestCase
 
     public function testInitRejectsSchemeOnlyDataPlaneUrl(): void
     {
-        $this->expectException(RudderException::class);
-        $this->expectExceptionMessage('data_plane_url');
+        $cases = [
+            'https with ssl true' => ['data_plane_url' => 'https://', 'ssl' => true],
+            'http with ssl false' => ['data_plane_url' => 'http://', 'ssl' => false],
+        ];
 
-        Rudder::init('test-write-key', [
-            'data_plane_url' => 'https://',
-        ]);
+        foreach ($cases as $label => $options) {
+            try {
+                Rudder::init('test-write-key', $options);
+                self::fail("Expected RudderException for case: $label");
+            } catch (RudderException $exception) {
+                self::assertStringContainsString('data_plane_url', $exception->getMessage(), $label);
+            }
+        }
     }
 
-    public function testInitAllowsFileConsumerWithoutDataPlaneUrl(): void
+    public function testInitAllowsFileConsumerWithoutDataPlaneUrlOrWithNullUrl(): void
     {
         $filename = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rudder-init-file-test-' . uniqid('', true) . '.log';
-        try {
-            Rudder::init('test-write-key', [
+        $cases = [
+            'omitted' => [
                 'consumer' => 'file',
                 'filename' => $filename,
-            ]);
-            self::assertInstanceOf(File::class, Rudder::getConsumer());
+            ],
+            'null data_plane_url' => [
+                'consumer' => 'file',
+                'filename' => $filename,
+                'data_plane_url' => null,
+            ],
+            'null host' => [
+                'consumer' => 'file',
+                'filename' => $filename,
+                'host' => null,
+            ],
+        ];
+
+        try {
+            foreach ($cases as $label => $options) {
+                $client = new ReflectionProperty(Rudder::class, 'client');
+                $client->setValue(null, null);
+
+                Rudder::init('test-write-key', $options);
+                self::assertInstanceOf(File::class, Rudder::getConsumer(), $label);
+            }
         } finally {
             $client = new ReflectionProperty(Rudder::class, 'client');
             $client->setValue(null, null);
             @unlink($filename);
+        }
+    }
+
+    public function testSendBatchFromFileExitsNonZeroAndPreservesInputOnInvalidOrMissingUrl(): void
+    {
+        $tmpDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rudder-sendbatch-test-' . uniqid('', true);
+        self::assertTrue(mkdir($tmpDir, 0755, true));
+        $inputFile = $tmpDir . DIRECTORY_SEPARATOR . 'events.log';
+        $eventLine = json_encode([
+            'type' => 'track',
+            'userId' => 'user-1',
+            'event' => 'Keep Me',
+            'timestamp' => '2026-12-03T00:00:00Z',
+        ]) . "\n";
+        file_put_contents($inputFile, $eventLine);
+
+        $script = __DIR__ . '/../examples/SendBatchFromFile.php';
+
+        try {
+            $cases = [
+                'missing url' => [
+                    PHP_BINARY,
+                    $script,
+                    '--secret',
+                    'test-secret',
+                    '--file',
+                    $inputFile,
+                ],
+                'scheme-only url' => [
+                    PHP_BINARY,
+                    $script,
+                    '--secret',
+                    'test-secret',
+                    '--data_plane_url',
+                    'https://',
+                    '--file',
+                    $inputFile,
+                ],
+            ];
+
+            foreach ($cases as $label => $cmd) {
+                $descriptors = [
+                    1 => ['pipe', 'w'],
+                    2 => ['pipe', 'w'],
+                ];
+                $proc = proc_open($cmd, $descriptors, $pipes);
+                self::assertIsResource($proc, $label);
+                $stdout = stream_get_contents($pipes[1]);
+                $stderr = stream_get_contents($pipes[2]);
+                fclose($pipes[1]);
+                fclose($pipes[2]);
+                $exitCode = proc_close($proc);
+
+                self::assertSame(1, $exitCode, "Expected exit code 1 for $label (stdout=$stdout stderr=$stderr)");
+                self::assertStringContainsString('data_plane_url', (string)$stderr, $label);
+                self::assertFileExists($inputFile, "Input file must remain untouched for $label");
+                self::assertSame($eventLine, file_get_contents($inputFile), $label);
+                self::assertSame(
+                    ['events.log'],
+                    array_values(array_diff(scandir($tmpDir) ?: [], ['.', '..'])),
+                    "No rotated file should be left behind for $label"
+                );
+            }
+        } finally {
+            foreach (glob($tmpDir . DIRECTORY_SEPARATOR . '*') ?: [] as $path) {
+                @unlink($path);
+            }
+            @rmdir($tmpDir);
         }
     }
 }
