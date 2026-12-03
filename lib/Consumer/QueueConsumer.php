@@ -1064,7 +1064,7 @@ abstract class QueueConsumer extends Consumer
                 $remainingCooldownMs
             );
 
-            if ($this->isShuttingDown && $this->deferredBatches === []) {
+            if ($this->isShuttingDown && $this->queue !== []) {
                 $this->handleError(429, 'Rate limit cooldown active at shutdown');
             }
 

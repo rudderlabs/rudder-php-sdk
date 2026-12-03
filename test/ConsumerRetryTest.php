@@ -764,6 +764,42 @@ class ConsumerRetryTest extends TestCase
         self::assertCount(1, $peerDifferentPath->recordedRequests);
     }
 
+    public function testShutdownDuringScopeCooldownReportsBothDeferredAndNewlyQueuedBatches(): void
+    {
+        $errors = [];
+        $consumer = new RetryTestConsumer('cooldown-mixed-shutdown', [
+            'data_plane_url' => 'http://cooldown-mixed-shutdown.local',
+            'ssl' => false,
+            'flush_at' => 10,
+            'max_retries' => 1,
+            'max_blocking_retry_delay' => 100,
+            'retry_jitter_ratio' => 0,
+            'error_handler' => static function (int $code, string $message) use (&$errors): void {
+                $errors[] = [$code, $message];
+            },
+        ]);
+        $consumer->enqueueTransportStep(
+            TransportResult::httpResponse(429, ['Retry-After' => '2'], 'Rate limited', 'Too Many Requests')
+        );
+
+        // First flush defers batch 1 and activates the 2s scope cooldown.
+        self::assertTrue($consumer->track(['userId' => 'u1', 'event' => 'Deferred']));
+        self::assertFalse($consumer->flush());
+        self::assertSame([], $errors);
+
+        // Queue a new event while the scope cooldown is still active, then destruct.
+        self::assertTrue($consumer->track(['userId' => 'u2', 'event' => 'Newly Queued']));
+        $consumer->__destruct();
+
+        self::assertSame(
+            [
+                [429, 'Rate limit cooldown active at shutdown'],
+                [429, 'Rate limited'],
+            ],
+            $errors
+        );
+    }
+
     /**
      * @template T
      * @param callable():T $callback
