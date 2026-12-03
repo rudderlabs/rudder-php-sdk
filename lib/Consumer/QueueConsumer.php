@@ -159,7 +159,7 @@ abstract class QueueConsumer extends Consumer
         while ($count > 0 && $success) {
             $batch = $this->takeNextBatch();
 
-            if (mb_strlen(serialize($batch), '8bit') >= $this->max_batch_size_bytes) {
+            if (strlen(serialize($batch)) >= $this->max_batch_size_bytes) {
                 $msg = 'Batch size is larger than 512KB';
                 error_log('[Analytics][' . $this->type . '] ' . $msg);
 
@@ -202,14 +202,22 @@ abstract class QueueConsumer extends Consumer
             return false;
         }
 
-        if (mb_strlen(json_encode($item), '8bit') >= $this->max_item_size_bytes) {
+        $encodedItem = json_encode($item);
+        if ($encodedItem === false) {
+            $msg = 'Failed to encode item payload';
+            error_log('[Analytics][' . $this->type . '] ' . $msg);
+
+            return false;
+        }
+
+        if (strlen($encodedItem) >= $this->max_item_size_bytes) {
             $msg = sprintf('Item size is larger than %d bytes', $this->max_item_size_bytes);
             error_log('[Analytics][' . $this->type . '] ' . $msg);
 
             return false;
         }
 
-        if (mb_strlen(serialize([$item]), '8bit') >= $this->max_batch_size_bytes) {
+        if (strlen(serialize([$item])) >= $this->max_batch_size_bytes) {
             $msg = sprintf('Item size exceeds max batch size of %d bytes', $this->max_batch_size_bytes);
             error_log('[Analytics][' . $this->type . '] ' . $msg);
 
@@ -218,7 +226,7 @@ abstract class QueueConsumer extends Consumer
 
         $prospectiveQueue = $this->queue;
         $prospectiveQueue[] = $item;
-        if (mb_strlen(serialize($prospectiveQueue), '8bit') >= $this->max_queue_size_bytes) {
+        if (strlen(serialize($prospectiveQueue)) >= $this->max_queue_size_bytes) {
             $msg = sprintf('Queue size is larger than %d bytes', $this->max_queue_size_bytes);
             error_log('[Analytics][' . $this->type . '] ' . $msg);
 
@@ -377,7 +385,7 @@ abstract class QueueConsumer extends Consumer
         $limit = min($this->flush_at, count($this->queue));
         $candidate = array_slice($this->queue, 0, $limit);
 
-        if (mb_strlen(serialize($candidate), '8bit') < $this->max_batch_size_bytes) {
+        if (strlen(serialize($candidate)) < $this->max_batch_size_bytes) {
             return array_splice($this->queue, 0, $limit);
         }
 
@@ -386,7 +394,7 @@ abstract class QueueConsumer extends Consumer
             $nextBatch = $batch;
             $nextBatch[] = $this->queue[$index];
 
-            if ($batch !== [] && mb_strlen(serialize($nextBatch), '8bit') >= $this->max_batch_size_bytes) {
+            if ($batch !== [] && strlen(serialize($nextBatch)) >= $this->max_batch_size_bytes) {
                 break;
             }
 

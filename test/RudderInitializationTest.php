@@ -14,8 +14,7 @@ class RudderInitializationTest extends TestCase
     protected function setUp(): void
     {
         $client = new ReflectionProperty(Rudder::class, 'client');
-        $client->setAccessible(true);
-        $client->setValue(null);
+        $client->setValue(null, null);
     }
 
     public function testStaticCallsRequireInitialization(): void

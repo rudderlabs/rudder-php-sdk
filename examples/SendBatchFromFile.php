@@ -93,7 +93,8 @@ foreach ($lines as $line) {
     $type = $payload['type'];
     $currentBatch[] = $payload;
     // flush before batch gets too big
-    if (mb_strlen((json_encode(['batch' => $currentBatch, 'sentAt' => date('c')])), '8bit') >= 512000) {
+    $encodedBatch = json_encode(['batch' => $currentBatch, 'sentAt' => date('c')]);
+    if ($encodedBatch !== false && strlen($encodedBatch) >= 512000) {
         $libCurlResponse = Rudder::flush();
         if ($libCurlResponse) {
             $successful += count($currentBatch) - 1;
