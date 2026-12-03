@@ -76,9 +76,10 @@ Rudder::init('YOUR_WRITE_KEY', [
 3. **Elapsed & Blocking Budgets**:
    - Attempt timeouts (`CURLOPT_TIMEOUT_MS`, `CURLOPT_CONNECTTIMEOUT_MS`, and socket stream timeouts) are clamped to the batch's remaining `max_elapsed_retry_time`, and deferred batches retain the deadline established on their first HTTP attempt.
    - `max_blocking_retry_delay` limits each individual retry or cooldown sleep (not cumulative sleep across `flush()`). When a single wait exceeds `max_blocking_retry_delay`, `flush()` stops blocking, preserves the deferred batch in memory, and sets the last delivery outcome to `RateLimited` or `RetryableLater`.
+   - **In-memory deferral & PHP-FPM teardown**: Deferred batches exist only in the consumer's in-memory state. During shutdown, `__destruct()` clears any deferred batches whose remaining wait still exceeds `max_blocking_retry_delay` and reports each discarded batch to `error_handler`. As a result, cross-flush deferral only helps long-lived workers or CLI scripts; under PHP-FPM, call `Rudder::getConsumer()->drainPendingMessages()` (when the consumer is a `QueueConsumer`) before request teardown if you need to persist or re-queue unsent events.
    - `max_elapsed_retry_time` bounds cumulative elapsed time across a batch's delivery lifecycle (default `30000` ms to protect request-scoped PHP web requests; long-lived workers can configure up to `300000` ms). If a wait or retry attempt cannot complete before that deadline, retrying stops with `RetryExhausted`.
 4. **In-Process `429` Cooldown**:
-   - HTTP `429` records an in-process cooldown keyed by `writeKey` + `data_plane_url`.
+   - HTTP `429` records an in-process cooldown keyed by `writeKey` + normalized `data_plane_url` (case-insensitive scheme and hostname, case-sensitive path).
    - Follow-up calls during an active cooldown beyond `max_blocking_retry_delay` return `false` (`RateLimited`, `attempts = 0`) without issuing extra HTTP requests or advancing attempt counters.
    - Long-lived worker test suites can reset cooldown state via `Rudder\Consumer\QueueConsumer::resetCooldowns()`.
 5. **Status/Headers-First Completion & Event Identity**:
@@ -87,28 +88,49 @@ Rudder::init('YOUR_WRITE_KEY', [
 
 ---
 
-## 4. Structured Delivery Outcomes
+## 4. Structured Delivery Outcomes & Consumer Inspection
 
-In 2.x, callers only observed a `bool` return value from `flush()` or synchronous calls. In 3.0, callers can inspect detailed metadata via `Rudder::getLastDeliveryOutcome()` (or `$client->getLastDeliveryOutcome()` / `$consumer->getLastDeliveryOutcome()`):
+In 2.x, callers only observed a `bool` return value from `flush()` or synchronous calls. In 3.0, callers can inspect detailed metadata via `Rudder::getLastDeliveryOutcome()` (or `$client->getLastDeliveryOutcome()` / `$consumer->getLastDeliveryOutcome()`), and access the underlying consumer via `Rudder::getConsumer()` (or `$client->getConsumer()`):
+
+Check `DeliveryOutcomeKind::QueueFull` immediately after an event call returns `false`, because a later successful `flush()` overwrites the last delivery outcome:
 
 ```php
 <?php
 
+use Rudder\Consumer\QueueConsumer;
 use Rudder\DeliveryOutcomeKind;
 use Rudder\Rudder;
+
+$accepted = Rudder::track([
+    'userId' => 'user-123',
+    'event'  => 'Order Completed',
+]);
+
+if (!$accepted) {
+    $enqueueOutcome = Rudder::getLastDeliveryOutcome();
+    if ($enqueueOutcome?->kind === DeliveryOutcomeKind::QueueFull) {
+        error_log("Queue full ({$enqueueOutcome->reason}); incoming event dropped");
+    }
+}
 
 $ok = Rudder::flush();
 $outcome = Rudder::getLastDeliveryOutcome();
 
 if (!$ok && $outcome !== null) {
     match ($outcome->kind) {
-        DeliveryOutcomeKind::QueueFull      => error_log("Queue full ({$outcome->reason}); incoming event dropped"),
         DeliveryOutcomeKind::Terminal       => error_log("Terminal failure ({$outcome->reason}, HTTP {$outcome->statusCode})"),
         DeliveryOutcomeKind::RateLimited    => error_log("Rate limited; next delay {$outcome->nextDelayMs}ms"),
         DeliveryOutcomeKind::RetryableLater => error_log("Deferred; next delay {$outcome->nextDelayMs}ms"),
         DeliveryOutcomeKind::RetryExhausted => error_log("Exhausted {$outcome->attempts} attempts in {$outcome->elapsedMs}ms"),
+        DeliveryOutcomeKind::QueueFull      => error_log("Queue full ({$outcome->reason}); incoming event dropped"),
         DeliveryOutcomeKind::Success        => null,
     };
+
+    // Recover queued and deferred messages before PHP-FPM request teardown if needed:
+    $consumer = Rudder::getConsumer();
+    if ($consumer instanceof QueueConsumer) {
+        $pendingMessages = $consumer->drainPendingMessages();
+    }
 }
 ```
 

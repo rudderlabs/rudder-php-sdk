@@ -98,6 +98,7 @@ All options below are optional and can be passed in `$options` to `Rudder::init(
   - Unknown `4xx`, `5xx`, and network/timeout errors: Bounded retries with exponential backoff and positive jitter (`>= floor`).
   - Once status line and headers are received, classification completes even if the response body stream truncates early.
 - **Retry Headers & Identity**: Retries preserve existing event `messageId` values and emit `Rsa-Retry-Attempt`, `Rsa-Since-Last-Attempt`, `Rsa-Since-First-Attempt`, and `Rsa-Retry-Reason` on retry attempts only.
+- **Deferred Batches & PHP-FPM Shutdown**: Deferred batches live only in the consumer's memory. When a wait exceeds `max_blocking_retry_delay`, deferral across later `flush()` calls helps long-lived workers and CLI scripts. Under request-scoped runtimes such as PHP-FPM, `__destruct()` discards any deferred batches that still cannot be sent within `max_blocking_retry_delay` and reports each discarded batch to `error_handler`. To recover unsent events before request teardown (for example, to persist them to an external queue), inspect `Rudder::getConsumer()` and call `drainPendingMessages()` on a `QueueConsumer`.
 - **Consumers**: `lib_curl` (default) and `socket` implement the full retry and outcome specification synchronously within `flush()`. `file` writes batches locally. `fork_curl` is `@deprecated` in 3.0.0 (scheduled for removal in 4.0.0) because detached shell `curl` execution cannot satisfy full retry, cooldown, or `413` splitting semantics.
 
 ## Send Events
@@ -105,6 +106,7 @@ All options below are optional and can be passed in `$options` to `Rudder::init(
 ```php
 <?php
 
+use Rudder\Consumer\QueueConsumer;
 use Rudder\DeliveryOutcomeKind;
 use Rudder\Rudder;
 
@@ -117,14 +119,31 @@ $accepted = Rudder::track([
     ],
 ]);
 
+if (!$accepted && Rudder::getLastDeliveryOutcome()?->kind === DeliveryOutcomeKind::QueueFull) {
+    // Queue reached max_queue_size or max_queue_size_bytes; incoming event was dropped.
+}
+
 $flushed = Rudder::flush();
 $outcome = Rudder::getLastDeliveryOutcome();
 
 if ($outcome !== null && $outcome->kind !== DeliveryOutcomeKind::Success) {
     // Inspect $outcome->kind, $outcome->reason, $outcome->statusCode,
     // $outcome->attempts, $outcome->elapsedMs, $outcome->retryAfterMs, $outcome->nextDelayMs
+    $consumer = Rudder::getConsumer();
+    if ($consumer instanceof QueueConsumer) {
+        // Recover queued and deferred messages before PHP-FPM request teardown if needed.
+        $pending = $consumer->drainPendingMessages();
+    }
 }
 ```
+
+### Accessing the Active Consumer (`Rudder::getConsumer()`)
+
+Use `Rudder::getConsumer()` (or `$client->getConsumer()`) to inspect the active `Rudder\Consumer` instance directly. For `QueueConsumer` implementations (`lib_curl`, `socket`, `fork_curl`), you can call:
+
+- `$consumer->drainPendingMessages()`: Removes and returns all queued and deferred messages (for example, to hand off to a durable queue before PHP-FPM teardown).
+- `$consumer->getDeliveredItemCount()`: Returns the total count of items acknowledged with HTTP `2xx`.
+- `$consumer->trackDeliveredMessageIds()` / `$consumer->drainDeliveredMessageIds()`: Opt in to tracking acknowledged `messageId` values and draining them for reconciliation.
 
 ## Acknowledgements
 
