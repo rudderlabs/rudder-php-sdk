@@ -124,11 +124,11 @@ abstract class QueueConsumer extends Consumer
         }
 
         if (isset($options['host'])) {
-            $this->host = preg_replace('(^https?://)', '', $options['host']);
+            $this->host = preg_replace('(^https?://)i', '', $options['host']);
         }
 
         if (isset($options['data_plane_url'])) {
-            $this->host = preg_replace('(^https?://)', '', $options['data_plane_url']);
+            $this->host = preg_replace('(^https?://)i', '', $options['data_plane_url']);
         }
 
         if (isset($options['compress_request'])) {
@@ -279,7 +279,7 @@ abstract class QueueConsumer extends Consumer
                 $this->lastDeliveryOutcome = $expiredOutcome;
             }
             if ($this->isShuttingDown) {
-                $this->deferredBatches = [];
+                $this->discardRemainingDeferredBatchesOnShutdown();
             }
 
             return false;
@@ -313,7 +313,7 @@ abstract class QueueConsumer extends Consumer
         } finally {
             $this->allowDeferral = false;
             if ($this->isShuttingDown) {
-                $this->deferredBatches = [];
+                $this->discardRemainingDeferredBatchesOnShutdown();
             }
         }
 
@@ -651,7 +651,28 @@ abstract class QueueConsumer extends Consumer
 
     protected function scopeKey(): string
     {
-        return $this->protocol . $this->host . "\n" . $this->secret;
+        $rawUrl = rtrim($this->protocol . $this->host, '/');
+        $parts = parse_url($rawUrl);
+        if (!is_array($parts) || !isset($parts['host'])) {
+            return $rawUrl . "\n" . $this->secret;
+        }
+
+        $scheme = isset($parts['scheme']) ? strtolower($parts['scheme']) . '://' : '';
+        $userInfo = '';
+        if (isset($parts['user'])) {
+            $userInfo = $parts['user'];
+            if (isset($parts['pass'])) {
+                $userInfo .= ':' . $parts['pass'];
+            }
+            $userInfo .= '@';
+        }
+        $host = strtolower($parts['host']);
+        $port = isset($parts['port']) ? ':' . $parts['port'] : '';
+        $path = $parts['path'] ?? '';
+        $query = isset($parts['query']) ? '?' . $parts['query'] : '';
+        $fragment = isset($parts['fragment']) ? '#' . $parts['fragment'] : '';
+
+        return $scheme . $userInfo . $host . $port . $path . $query . $fragment . "\n" . $this->secret;
     }
 
     private function deliverBatchState(DeferredBatch $state, bool $resumingDeferred = false): bool
@@ -1043,7 +1064,7 @@ abstract class QueueConsumer extends Consumer
                 $remainingCooldownMs
             );
 
-            if ($this->isShuttingDown) {
+            if ($this->isShuttingDown && $this->deferredBatches === []) {
                 $this->handleError(429, 'Rate limit cooldown active at shutdown');
             }
 
@@ -1069,7 +1090,9 @@ abstract class QueueConsumer extends Consumer
             if ($batch->nextRetryAtMs > $nowMs) {
                 $remainingWaitMs = $batch->nextRetryAtMs - $nowMs;
                 if ($remainingWaitMs > $this->retryConfig->maxBlockingRetryDelay) {
-                    array_unshift($this->deferredBatches, $batch);
+                    if (!$this->isShuttingDown) {
+                        array_unshift($this->deferredBatches, $batch);
+                    }
                     $kind = $batch->lastReason === 'server-429'
                         ? DeliveryOutcomeKind::RateLimited
                         : DeliveryOutcomeKind::RetryableLater;
@@ -1083,13 +1106,8 @@ abstract class QueueConsumer extends Consumer
                         $remainingWaitMs
                     );
 
-                    $shouldReportShutdownError = $batch->lastStatusCode !== null
-                        || ($batch->attempt > 0 && !$batch->lastErrorReported);
-                    if ($this->isShuttingDown && $shouldReportShutdownError) {
-                        $this->handleError(
-                            $batch->lastStatusCode ?? $batch->lastErrorCode,
-                            $batch->lastErrorMessage
-                        );
+                    if ($this->isShuttingDown) {
+                        $this->reportDiscardedDeferredBatchOnShutdown($batch);
                     }
 
                     return false;
@@ -1108,6 +1126,28 @@ abstract class QueueConsumer extends Consumer
         }
 
         return true;
+    }
+
+    private function discardRemainingDeferredBatchesOnShutdown(): void
+    {
+        foreach ($this->deferredBatches as $batch) {
+            $this->reportDiscardedDeferredBatchOnShutdown($batch);
+        }
+        $this->deferredBatches = [];
+    }
+
+    private function reportDiscardedDeferredBatchOnShutdown(DeferredBatch $batch): void
+    {
+        $shouldReportShutdownError = $batch->lastStatusCode !== null
+            || ($batch->attempt > 0 && !$batch->lastErrorReported);
+        if ($shouldReportShutdownError) {
+            $this->handleError(
+                $batch->lastStatusCode ?? $batch->lastErrorCode,
+                $batch->lastErrorMessage
+            );
+        } elseif ($batch->attempt === 0) {
+            $this->handleError(429, 'Rate limit cooldown active at shutdown');
+        }
     }
 
     private function deferredItemCount(): int

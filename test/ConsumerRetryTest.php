@@ -675,6 +675,95 @@ class ConsumerRetryTest extends TestCase
         self::assertSame('mix-fresh', $consumerMixed->recordedRequests[1]['messages'][0]['messageId']);
     }
 
+    public function testShutdownReportsAllDiscardedDeferredBatchesFrom413Split(): void
+    {
+        $errors = [];
+        $consumer = new RetryTestConsumer('split-shutdown-key', [
+            'data_plane_url' => 'http://split-shutdown.local',
+            'ssl' => false,
+            'flush_at' => 10,
+            'max_retries' => 1,
+            'max_blocking_retry_delay' => 100,
+            'retry_jitter_ratio' => 0,
+            'error_handler' => static function (int $code, string $message) use (&$errors): void {
+                $errors[] = [$code, $message];
+            },
+        ]);
+        $consumer->enqueueTransportStep(
+            TransportResult::httpResponse(413, [], 'Too large', 'Payload Too Large')
+        );
+        $consumer->enqueueTransportStep(
+            TransportResult::httpResponse(503, ['Retry-After' => '1'], 'Left unavailable', 'Left Unavailable')
+        );
+        $consumer->enqueueTransportStep(
+            TransportResult::httpResponse(503, ['Retry-After' => '1'], 'Right unavailable', 'Right Unavailable')
+        );
+
+        self::assertTrue($consumer->track(['userId' => 'u1', 'event' => 'Left', 'messageId' => 'sd-left']));
+        self::assertTrue($consumer->track(['userId' => 'u2', 'event' => 'Right', 'messageId' => 'sd-right']));
+        self::assertFalse($consumer->flush());
+        self::assertSame([], $errors);
+
+        $consumer->__destruct();
+
+        self::assertSame([], $consumer->drainPendingMessages());
+        self::assertSame(
+            [
+                [503, 'Left unavailable'],
+                [503, 'Right unavailable'],
+            ],
+            $errors
+        );
+    }
+
+    public function testCooldownScopeNormalizesSchemeAndHostnameCaseWhilePreservingPathCase(): void
+    {
+        $peerUpper = new RetryTestConsumer('case-key', [
+            'data_plane_url' => 'HTTPS://DP.Example.TEST/Data-Plane/',
+            'ssl' => true,
+            'flush_at' => 10,
+            'max_retries' => 0,
+            'max_blocking_retry_delay' => 100,
+            'retry_jitter_ratio' => 0,
+        ]);
+        $peerLower = new RetryTestConsumer('case-key', [
+            'data_plane_url' => 'https://dp.example.test/Data-Plane',
+            'ssl' => true,
+            'flush_at' => 10,
+            'max_retries' => 0,
+            'max_blocking_retry_delay' => 100,
+            'retry_jitter_ratio' => 0,
+        ]);
+        $peerDifferentPath = new RetryTestConsumer('case-key', [
+            'data_plane_url' => 'https://dp.example.test/data-plane',
+            'ssl' => true,
+            'flush_at' => 10,
+            'max_retries' => 0,
+            'max_blocking_retry_delay' => 100,
+            'retry_jitter_ratio' => 0,
+        ]);
+
+        $peerUpper->enqueueTransportStep(
+            TransportResult::httpResponse(429, ['Retry-After' => '2'], 'Rate limited', 'Too Many Requests')
+        );
+        $peerLower->enqueueTransportStep(TransportResult::httpResponse(200, [], 'OK', 'OK'));
+        $peerDifferentPath->enqueueTransportStep(TransportResult::httpResponse(200, [], 'OK', 'OK'));
+
+        self::assertTrue($peerUpper->track(['userId' => 'u1', 'event' => 'Trigger 429']));
+        self::assertFalse($peerUpper->flush());
+
+        // Same host (different case) and same path must honor the shared cooldown.
+        self::assertTrue($peerLower->track(['userId' => 'u2', 'event' => 'Same Scope']));
+        self::assertFalse($peerLower->flush());
+        self::assertCount(0, $peerLower->recordedRequests);
+        self::assertSame(DeliveryOutcomeKind::RateLimited, $peerLower->getLastDeliveryOutcome()?->kind);
+
+        // Different path casing stays a distinct scope and delivers immediately.
+        self::assertTrue($peerDifferentPath->track(['userId' => 'u3', 'event' => 'Other Path']));
+        self::assertTrue($peerDifferentPath->flush());
+        self::assertCount(1, $peerDifferentPath->recordedRequests);
+    }
+
     /**
      * @template T
      * @param callable():T $callback
