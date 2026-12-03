@@ -57,12 +57,12 @@ Or instantiate multiple clients independently with `new Rudder\Client(...)`.
 
 ## SDK Initialization options
 
-All options below are optional and can be passed in `$options` to `Rudder::init()` or `new Client()`:
+Pass `$options` to `Rudder::init()` or `new Client()`. `data_plane_url` is required for HTTP consumers (`lib_curl`, `socket`, and `fork_curl`); all other options are optional:
 
 | Name | Type | Default value | Description |
 |:-----|:-----|:--------------|:------------|
 | `consumer` | `string` | `lib_curl` | Delivery consumer (`lib_curl`, `socket`, `file`, or deprecated `fork_curl`). |
-| `data_plane_url` | `string` | `hosted.rudderlabs.com` | Data Plane host or URL (`http://` / `https://` prefix optional when `ssl` is set). |
+| `data_plane_url` | `string` | *Required* | Required for HTTP consumers (no default host). Data Plane host or URL (`http://` / `https://` prefix optional when `ssl` is set). Throws `Rudder\RudderException` when missing or empty. |
 | `debug` | `bool` | `false` | Logs consumer errors via `error_log()` (and runs deprecated `fork_curl` in the foreground when flushing). Does not change queueing; set `'flush_at' => 1` or call `Rudder::flush()` to send each event immediately. |
 | `ssl` | `bool` | `true` | Use HTTPS/SSL for HTTP delivery. |
 | `tls` | `bool\|string` | `''` | For `socket`, connect with `tls://` instead of `ssl://`. |

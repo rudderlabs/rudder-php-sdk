@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Rudder;
 
 use Rudder\Consumer\Consumer;
+use Rudder\Consumer\File;
+use Rudder\Consumer\QueueConsumer;
 
 class Rudder
 {
@@ -14,33 +16,63 @@ class Rudder
      * Initializes the default client to use. Uses the libcurl consumer by default.
      *
      * @param string $writeKey your project's write key
-     * @param array $options passed straight to the client
+     * @param array $options passed straight to the client; must include 'data_plane_url' for HTTP consumers
      *
      * @throws RudderException
      */
     public static function init(string $writeKey, array $options = []): void
     {
         self::assert($writeKey, 'Rudder::init() requires write key');
-        $dataPlaneUrl = 'hosted.rudderlabs.com';
 
-        if (isset($options['host'])) {
-            $dataPlaneUrl = self::handleSSL($options['host'], $options['ssl'] ?? true);
+        $hasDataPlaneUrl = array_key_exists('data_plane_url', $options);
+        $hasHost = array_key_exists('host', $options);
+
+        if ($hasHost) {
             $msg = 'WARNING: host option to be deprecated soon, please use new option data_plane_url';
             error_log('[Analytics] ' . $msg);
         }
 
-        if (isset($options['data_plane_url'])) {
-            $dataPlaneUrl = self::handleSSL($options['data_plane_url'], $options['ssl'] ?? true);
-        }
+        if ($hasDataPlaneUrl || $hasHost) {
+            $rawDataPlaneUrl = $hasDataPlaneUrl ? $options['data_plane_url'] : $options['host'];
+            if (!is_string($rawDataPlaneUrl) || trim($rawDataPlaneUrl) === '') {
+                throw new RudderException("Rudder::init() requires a non-empty 'data_plane_url' option");
+            }
 
-        $options['data_plane_url'] = $dataPlaneUrl;
-        $options['host'] = $dataPlaneUrl;
+            $dataPlaneUrl = self::handleSSL(trim($rawDataPlaneUrl), (bool)($options['ssl'] ?? true));
+            $options['data_plane_url'] = $dataPlaneUrl;
+            $options['host'] = $dataPlaneUrl;
+        } elseif (self::consumerRequiresDataPlaneUrl($options['consumer'] ?? 'lib_curl')) {
+            throw new RudderException("Rudder::init() requires a non-empty 'data_plane_url' option");
+        }
 
         self::$client = new Client($writeKey, $options);
 
         if (!function_exists('json_encode')) {
             throw new RudderException('Rudder needs the JSON PHP extension.');
         }
+    }
+
+    /**
+     * Determine whether the selected consumer requires a data plane URL.
+     *
+     * @param mixed $consumerType
+     */
+    private static function consumerRequiresDataPlaneUrl($consumerType): bool
+    {
+        if ($consumerType === 'file' || $consumerType === File::class) {
+            return false;
+        }
+
+        if (
+            is_string($consumerType)
+            && class_exists($consumerType)
+            && is_subclass_of($consumerType, Consumer::class)
+            && !is_subclass_of($consumerType, QueueConsumer::class)
+        ) {
+            return false;
+        }
+
+        return true;
     }
 
     /**

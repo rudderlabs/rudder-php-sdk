@@ -6,6 +6,7 @@ namespace Rudder\Test;
 
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
+use Rudder\Consumer\File;
 use Rudder\Rudder;
 use Rudder\RudderException;
 
@@ -39,6 +40,57 @@ class RudderInitializationTest extends TestCase
                     $exception->getMessage()
                 );
             }
+        }
+    }
+
+    public function testInitRequiresDataPlaneUrlForHttpConsumers(): void
+    {
+        $cases = [
+            'missing options' => [],
+            'empty data_plane_url' => ['data_plane_url' => ''],
+            'whitespace data_plane_url' => ['data_plane_url' => '   '],
+            'null data_plane_url' => ['data_plane_url' => null],
+            'empty host' => ['host' => ''],
+            'socket consumer without url' => ['consumer' => 'socket'],
+            'empty data_plane_url overrides host' => [
+                'host' => 'https://dataplane.test',
+                'data_plane_url' => '',
+            ],
+        ];
+
+        foreach ($cases as $label => $options) {
+            try {
+                Rudder::init('test-write-key', $options);
+                self::fail("Expected RudderException for case: $label");
+            } catch (RudderException $exception) {
+                self::assertStringContainsString('data_plane_url', $exception->getMessage(), $label);
+            }
+        }
+    }
+
+    public function testInitRejectsSchemeOnlyDataPlaneUrl(): void
+    {
+        $this->expectException(RudderException::class);
+        $this->expectExceptionMessage('data_plane_url');
+
+        Rudder::init('test-write-key', [
+            'data_plane_url' => 'https://',
+        ]);
+    }
+
+    public function testInitAllowsFileConsumerWithoutDataPlaneUrl(): void
+    {
+        $filename = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rudder-init-file-test-' . uniqid('', true) . '.log';
+        try {
+            Rudder::init('test-write-key', [
+                'consumer' => 'file',
+                'filename' => $filename,
+            ]);
+            self::assertInstanceOf(File::class, Rudder::getConsumer());
+        } finally {
+            $client = new ReflectionProperty(Rudder::class, 'client');
+            $client->setValue(null, null);
+            @unlink($filename);
         }
     }
 }

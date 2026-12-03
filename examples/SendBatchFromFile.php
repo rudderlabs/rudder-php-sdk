@@ -18,6 +18,9 @@ $args = parse($argv);
 if (!isset($args['secret'])) {
     die('--secret must be given');
 }
+if (!isset($args['data_plane_url']) || trim((string)$args['data_plane_url']) === '') {
+    die('--data_plane_url must be given');
+}
 if (!isset($args['file'])) {
     die('--file must be given');
 }
@@ -114,7 +117,7 @@ $error_handler = static function ($code, $msg) use (&$hadError): void {
 $initOptions = [
     'ssl' => ($args['ssl'] ?? 'true') !== 'false',
     'compress_request' => ($args['compress_request'] ?? 'true') !== 'false',
-    'data_plane_url' => $args['data_plane_url'] ?? 'hosted.rudderlabs.com',
+    'data_plane_url' => $args['data_plane_url'],
     'debug' => true,
     'error_handler' => $error_handler,
 ];
