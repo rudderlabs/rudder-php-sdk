@@ -10,6 +10,7 @@ use RecursiveIteratorIterator;
 use ReflectionProperty;
 use Rudder\Client;
 use Rudder\Consumer\QueueConsumer;
+use Rudder\DeliveryOutcomeKind;
 use SplFileInfo;
 
 class QueueConsumerSizeOptionsTest extends TestCase
@@ -371,6 +372,100 @@ class QueueConsumerSizeOptionsTest extends TestCase
         }
 
         self::assertSame([], $violations, 'Runtime PHP files must not depend on ext-mbstring functions.');
+    }
+
+    public function testMaxQueueSizeEnforcesExactBoundaryAndReportsQueueFullDrops(): void
+    {
+        $errors = [];
+        $consumer = $this->createConsumer([
+            'flush_at' => 10,
+            'max_queue_size' => 2,
+            'error_handler' => static function (int $code, string $message) use (&$errors): void {
+                $errors[] = ['code' => $code, 'message' => $message];
+            },
+        ]);
+
+        $first = ['userId' => 'user-1', 'event' => 'First'];
+        $second = ['userId' => 'user-1', 'event' => 'Second'];
+        $third = ['userId' => 'user-1', 'event' => 'Third'];
+
+        self::assertTrue($consumer->track($first));
+        self::assertTrue($consumer->track($second));
+
+        [$acceptedThird, $log] = $this->captureErrorLog(
+            static fn (): bool => $consumer->track($third)
+        );
+
+        self::assertFalse($acceptedThird);
+        self::assertStringContainsString('Queue size limit of 2 items reached', $log);
+        self::assertCount(1, $errors);
+        self::assertSame(0, $errors[0]['code']);
+        self::assertSame('Queue size limit of 2 items reached', $errors[0]['message']);
+
+        $outcome = $consumer->getLastDeliveryOutcome();
+        self::assertNotNull($outcome);
+        self::assertSame(DeliveryOutcomeKind::QueueFull, $outcome->kind);
+        self::assertSame('queue-full', $outcome->reason);
+        self::assertNull($outcome->statusCode);
+        self::assertSame(0, $outcome->attempts);
+        self::assertSame(0, $outcome->elapsedMs);
+
+        self::assertTrue($consumer->flush());
+        self::assertCount(1, $consumer->flushedBatches);
+        self::assertSame([$first, $second], $consumer->flushedBatches[0]);
+    }
+
+    public function testMaxQueueSizeBytesOverflowReportsQueueFullOutcomeAndErrorHandler(): void
+    {
+        $item = [
+            'userId' => 'user-1',
+            'event' => 'Queued Byte Cap Event',
+            'properties' => ['payload' => str_repeat('q', 150)],
+        ];
+        $twoItemQueueSize = strlen(serialize([$item, $item]));
+        $errors = [];
+
+        $consumer = $this->createConsumer([
+            'flush_at' => 10,
+            'max_queue_size_bytes' => $twoItemQueueSize,
+            'error_handler' => static function (int $code, string $message) use (&$errors): void {
+                $errors[] = ['code' => $code, 'message' => $message];
+            },
+        ]);
+
+        self::assertTrue($consumer->track($item));
+
+        [$accepted, $log] = $this->captureErrorLog(
+            static fn (): bool => $consumer->track($item)
+        );
+
+        self::assertFalse($accepted);
+        self::assertStringContainsString('Queue size is larger than ' . $twoItemQueueSize . ' bytes', $log);
+        self::assertCount(1, $errors);
+        self::assertSame(0, $errors[0]['code']);
+        self::assertSame('Queue size is larger than ' . $twoItemQueueSize . ' bytes', $errors[0]['message']);
+
+        $outcome = $consumer->getLastDeliveryOutcome();
+        self::assertNotNull($outcome);
+        self::assertSame(DeliveryOutcomeKind::QueueFull, $outcome->kind);
+        self::assertSame('queue-full', $outcome->reason);
+        self::assertSame(0, $outcome->attempts);
+    }
+
+    /**
+     * @dataProvider invalidSizeOptionProvider
+     * @param mixed $invalidValue
+     */
+    public function testInvalidMaxQueueSizeFallsBackToDefault($invalidValue): void
+    {
+        [$consumer, $log] = $this->captureErrorLog(
+            fn (): QueueConsumer => $this->createConsumer([
+                'max_queue_size' => $invalidValue,
+            ])
+        );
+
+        self::assertSame(10000, $this->readProtectedInt($consumer, 'max_queue_size'));
+        self::assertStringContainsString('Max queue size must be a positive integer', $log);
     }
 
     /**
