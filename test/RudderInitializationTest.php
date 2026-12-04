@@ -346,6 +346,21 @@ class RudderInitializationTest extends TestCase
             self::assertSame($eventLine, file_get_contents($defaultLog));
             self::assertSame(['analytics.log'], array_values(array_diff(scandir($tmpDir) ?: [], ['.', '..'])));
 
+            // A bare `--consumer` must not fall back to the default HTTP consumer.
+            [$exitCode, $stdout, $stderr] = $this->runSendBatchFromFile($tmpDir, [
+                '--secret',
+                'test-secret',
+                '--data_plane_url',
+                'http://127.0.0.1:9',
+                '--consumer',
+                '--file',
+                $defaultLog,
+            ]);
+            self::assertSame(1, $exitCode, "Expected exit code 1 (stdout=$stdout stderr=$stderr)");
+            self::assertStringContainsString('--consumer', $stderr);
+            self::assertSame($eventLine, file_get_contents($defaultLog));
+            self::assertSame(['analytics.log'], array_values(array_diff(scandir($tmpDir) ?: [], ['.', '..'])));
+
             // `--secret` as the last token has no value either.
             [$exitCode, $stdout, $stderr] = $this->runSendBatchFromFile($tmpDir, [
                 '--consumer',
@@ -404,7 +419,53 @@ class RudderInitializationTest extends TestCase
             ]);
             self::assertSame(0, $exitCode, "Expected exit code 0 (stdout=$stdout stderr=$stderr)");
             self::assertStringNotContainsString('--data_plane_url', $stderr);
-            self::assertStringContainsString('File Consumer Class No Url', (string)file_get_contents($defaultLog));
+            $output = (string)file_get_contents($defaultLog);
+            self::assertStringContainsString('File Consumer Class No Url', $output);
+            // The input has no messageId. The SDK adds one when it processes the event.
+            self::assertStringContainsString('"messageId"', $output);
+        } finally {
+            foreach (glob($tmpDir . DIRECTORY_SEPARATOR . '*') ?: [] as $path) {
+                @unlink($path);
+            }
+            @rmdir($tmpDir);
+        }
+    }
+
+    public function testSendBatchFromFileAcceptsValuesThatStartWithDashes(): void
+    {
+        $tmpDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rudder-sendbatch-dash-' . uniqid('', true);
+        self::assertTrue(mkdir($tmpDir, 0755, true));
+        $defaultLog = $tmpDir . DIRECTORY_SEPARATOR . 'analytics.log';
+        $event = json_encode([
+            'type' => 'track',
+            'userId' => 'user-dash',
+            'event' => 'Dash Value',
+            'timestamp' => '2026-12-04T00:00:00Z',
+        ]) . "\n";
+
+        try {
+            // A value that is not an option name of the script, in the separate-argument form.
+            file_put_contents($defaultLog, $event);
+            [$exitCode, $stdout, $stderr] = $this->runSendBatchFromFile($tmpDir, [
+                '--secret',
+                '--opaque-key',
+                '--consumer',
+                'file',
+                '--file',
+                $defaultLog,
+            ]);
+            self::assertSame(0, $exitCode, "Expected exit code 0 (stdout=$stdout stderr=$stderr)");
+            self::assertStringContainsString('"messageId"', (string)file_get_contents($defaultLog));
+
+            // A value that is an option name, in the `--name=value` form.
+            file_put_contents($defaultLog, $event);
+            [$exitCode, $stdout, $stderr] = $this->runSendBatchFromFile($tmpDir, [
+                '--secret=--consumer',
+                '--consumer=file',
+                '--file=' . $defaultLog,
+            ]);
+            self::assertSame(0, $exitCode, "Expected exit code 0 (stdout=$stdout stderr=$stderr)");
+            self::assertStringContainsString('"messageId"', (string)file_get_contents($defaultLog));
         } finally {
             foreach (glob($tmpDir . DIRECTORY_SEPARATOR . '*') ?: [] as $path) {
                 @unlink($path);

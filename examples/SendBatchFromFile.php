@@ -14,7 +14,14 @@ use Rudder\RudderException;
  */
 require __DIR__ . '/../vendor/autoload.php';
 
-$args = parse($argv);
+[$args, $optionsWithoutValue] = parse($argv);
+
+// Stop before any default applies or the input file is renamed. A bare `--consumer` must not fall back to lib_curl.
+if ($optionsWithoutValue !== []) {
+    $name = $optionsWithoutValue[0];
+    fwrite(STDERR, "--$name must be given a value (use --$name=VALUE for a literal option name)\n");
+    exit(1);
+}
 
 if (!isset($args['secret']) || empty($args['secret'])) {
     fwrite(STDERR, "--secret must be given\n");
@@ -26,7 +33,7 @@ if ($requiresDataPlaneUrl && (!isset($args['data_plane_url']) || trim((string)$a
     fwrite(STDERR, "--data_plane_url must be given\n");
     exit(1);
 }
-if (!isset($args['file'])) {
+if (!isset($args['file']) || $args['file'] === '') {
     fwrite(STDERR, "--file must be given\n");
     exit(1);
 }
@@ -275,25 +282,67 @@ function isDeferredOutcome(?DeliveryOutcome $outcome): bool
 }
 
 /**
- * Parse CLI flags (--key value).
+ * Parse CLI flags: `--name value` or `--name=value`.
  *
- * An option without a value (the last token, or followed by another `--` option) is
- * left unset, so a bare `--secret` fails validation instead of taking the next option name.
+ * In the `--name value` form, the next token is the value unless it is another option of this script
+ * (for example `--consumer`). So `--file --events.log` reads the file `--events.log`, while a bare
+ * `--secret --consumer file` reports `secret` as an option without a value. Use `--secret=--consumer`
+ * for a value that is an option name.
  *
  * @param array<int,string> $argv
- * @return array<string,string>
+ * @return array{0: array<string,string>, 1: list<string>} the values, and the options given without a value
  */
 function parse(array $argv): array
 {
-    $ret = [];
+    $knownOptions = [
+        'secret',
+        'data_plane_url',
+        'file',
+        'consumer',
+        'ssl',
+        'compress_request',
+        'flush_at',
+        'max_retries',
+        'max_elapsed_retry_time',
+        'max_blocking_retry_delay',
+    ];
+    $optionName = static function (string $token): ?string {
+        if (strpos($token, '--') !== 0) {
+            return null;
+        }
+        $name = substr($token, 2);
+        $equals = strpos($name, '=');
 
-    foreach ($argv as $i => $iValue) {
-        $arg = $iValue;
-        if (strpos($arg, '--') !== 0 || !isset($argv[$i + 1]) || strpos($argv[$i + 1], '--') === 0) {
+        return $equals === false ? $name : substr($name, 0, $equals);
+    };
+
+    $values = [];
+    $withoutValue = [];
+    $count = count($argv);
+    for ($i = 1; $i < $count; $i++) {
+        $token = $argv[$i];
+        $name = $optionName($token);
+        if ($name === null || $name === '') {
             continue;
         }
-        $ret[substr($arg, 2)] = trim($argv[$i + 1]);
+        $equals = strpos($token, '=');
+        if ($equals !== false) {
+            $value = trim(substr($token, $equals + 1));
+            if ($value === '') {
+                $withoutValue[] = $name;
+            } else {
+                $values[$name] = $value;
+            }
+            continue;
+        }
+        $next = $argv[$i + 1] ?? null;
+        if ($next === null || trim($next) === '' || in_array($optionName($next), $knownOptions, true)) {
+            $withoutValue[] = $name;
+            continue;
+        }
+        $values[$name] = trim($next);
+        $i++;
     }
 
-    return $ret;
+    return [$values, $withoutValue];
 }
