@@ -245,6 +245,25 @@ class ConsumerRetryTest extends TestCase
         self::assertSame('client-unknown', $unknownTransport->reason);
     }
 
+    public function testTransportFailureAfter503HasOnlyTheFinalAttemptDetails(): void
+    {
+        $consumer = new RetryTestConsumer('retry-then-timeout', ['flush_at' => 1, 'max_retries' => 1]);
+        $consumer->enqueueTransportStep(
+            TransportResult::httpResponse(503, ['Retry-After' => '0'], 'maintenance', 'Service Unavailable')
+        );
+        $consumer->enqueueTransportStep(TransportResult::transportFailure(110, 'timed out', true));
+
+        self::assertFalse($consumer->track(['userId' => 'u', 'event' => 'retry then timeout']));
+        $outcome = $consumer->getLastDeliveryOutcome();
+        self::assertSame(DeliveryOutcomeKind::RetryExhausted, $outcome?->kind);
+        self::assertSame('client-timeout', $outcome->reason);
+        self::assertSame(2, $outcome->attempts);
+        self::assertNull($outcome->statusCode);
+        self::assertNull($outcome->statusText);
+        self::assertNull($outcome->serverMessage);
+        self::assertNull($outcome->retryAfterMs);
+    }
+
     public function testRetryableLaterAndShortCooldownWaitPaths(): void
     {
         $consumer = new RetryTestConsumer('retryable-later-key', [
@@ -268,6 +287,8 @@ class ConsumerRetryTest extends TestCase
         self::assertSame(DeliveryOutcomeKind::RetryableLater, $consumer->getLastDeliveryOutcome()?->kind);
         self::assertSame('server-503', $consumer->getLastDeliveryOutcome()?->reason);
         self::assertSame(10000, $consumer->getLastDeliveryOutcome()?->nextDelayMs);
+        self::assertSame('Service Unavailable', $consumer->getLastDeliveryOutcome()?->statusText);
+        self::assertSame('Unavailable', $consumer->getLastDeliveryOutcome()?->serverMessage);
         self::assertSame(1, $consumer->getLastDeliveryOutcome()?->attempts);
 
         // Advance to within max_blocking_retry_delay so flushDeferredBatches waits the remaining 500ms and succeeds.
@@ -595,6 +616,8 @@ class ConsumerRetryTest extends TestCase
         self::assertSame(DeliveryOutcomeKind::RetryExhausted, $outcome250->kind);
         self::assertSame('server-429', $outcome250->reason);
         self::assertSame(429, $outcome250->statusCode);
+        self::assertSame('Too Many Requests', $outcome250->statusText);
+        self::assertSame('Rate limited', $outcome250->serverMessage);
         self::assertSame(1, $outcome250->attempts);
         self::assertSame(250, $outcome250->elapsedMs);
         self::assertSame([], $consumer250->recordedSleepsUs);

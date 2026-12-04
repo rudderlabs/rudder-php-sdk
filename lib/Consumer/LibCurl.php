@@ -37,6 +37,8 @@ class LibCurl extends QueueConsumer
         $statusCode = 0;
         $statusReason = '';
         $headersComplete = false;
+        $body = '';
+        $bodyLimitReached = false;
 
         $effectiveTimeoutMs = $this->curl_timeout > 0
             ? min($this->curl_timeout * 1000, $timeoutMs)
@@ -52,7 +54,21 @@ class LibCurl extends QueueConsumer
         curl_setopt($ch, CURLOPT_CONNECTTIMEOUT_MS, max(1, $effectiveConnectTimeoutMs));
         curl_setopt($ch, CURLOPT_HTTPHEADER, $this->buildRequestHeaders($messages, $retryHeaders));
         curl_setopt($ch, CURLOPT_URL, $url);
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt(
+            $ch,
+            CURLOPT_WRITEFUNCTION,
+            static function ($handle, string $chunk) use (&$body, &$bodyLimitReached): int {
+                $remaining = TransportResult::MAX_BODY_BYTES - strlen($body);
+                $body .= substr($chunk, 0, $remaining);
+                if (strlen($body) === TransportResult::MAX_BODY_BYTES) {
+                    // Stop the transfer now, even when the server stalls after this chunk.
+                    $bodyLimitReached = true;
+                    return 0;
+                }
+
+                return strlen($chunk);
+            }
+        );
 
         if ($forceFreshConnection) {
             curl_setopt($ch, CURLOPT_FRESH_CONNECT, true);
@@ -66,7 +82,8 @@ class LibCurl extends QueueConsumer
                 &$responseHeaders,
                 &$statusCode,
                 &$statusReason,
-                &$headersComplete
+                &$headersComplete,
+                &$body
             ): int {
                 $curlHandle = $curlHeaderArgs[0];
                 $headerLine = (string)$curlHeaderArgs[1];
@@ -88,11 +105,17 @@ class LibCurl extends QueueConsumer
                 }
 
                 if (preg_match('#^HTTP/\d+(?:\.\d+)?\s+(\d{3})(?:\s+(.*))?$#i', $trimmed, $matches) === 1) {
+                    $body = '';
                     $statusCode = (int)$matches[1];
                     $statusReason = isset($matches[2]) ? trim($matches[2]) : '';
                     $responseHeaders = [];
                     $headersComplete = false;
 
+                    return $headerLength;
+                }
+
+                // Trailers cannot replace the retry policy from the final response headers.
+                if ($headersComplete) {
                     return $headerLength;
                 }
 
@@ -105,26 +128,22 @@ class LibCurl extends QueueConsumer
             }
         );
 
-        $responseContent = curl_exec($ch);
+        curl_exec($ch);
         $err = curl_error($ch);
         $errorCode = curl_errno($ch);
         $resolvedStatus = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
 
         if ($headersComplete && $resolvedStatus >= 200 && $statusCode >= 200) {
-            if ($err !== '' && $this->debug()) {
+            if ($err !== '' && !$bodyLimitReached && $this->debug()) {
                 error_log(
                     sprintf('[Analytics][%s] Body read failed after HTTP %d: %s', $this->type, $resolvedStatus, $err)
                 );
             }
 
-            $body = is_string($responseContent) ? $responseContent : '';
-
             return TransportResult::httpResponse($resolvedStatus, $responseHeaders, $body, $statusReason);
         }
 
         if ($err === '' && $resolvedStatus > 0) {
-            $body = is_string($responseContent) ? $responseContent : '';
-
             return TransportResult::httpResponse($resolvedStatus, $responseHeaders, $body, $statusReason);
         }
 

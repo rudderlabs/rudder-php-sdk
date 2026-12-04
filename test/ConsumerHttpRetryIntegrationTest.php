@@ -352,6 +352,115 @@ class ConsumerHttpRetryIntegrationTest extends TestCase
     /**
      * @dataProvider consumerProvider
      */
+    public function testLargeRejectionExposesOnlyTheBodyPrefix(string $consumerType): void
+    {
+        $prefix = str_pad('key disabled: ', 65536, 'x');
+        $url = $this->startFakeServer([
+            ['status' => 401, 'reason' => 'Unauthorized', 'body' => $prefix . str_repeat('z', 8 * 1024 * 1024)],
+            ['status' => 200, 'reason' => 'OK'],
+        ]);
+        $errors = [];
+        $client = new Client('wk-large', [
+            'compress_request' => false,
+            'consumer' => $consumerType,
+            'data_plane_url' => $url,
+            'ssl' => false,
+            'flush_at' => 1,
+            'error_handler' => static function (int $code, string $message) use (&$errors): void {
+                $errors[] = [$code, $message];
+            },
+        ]);
+
+        memory_reset_peak_usage();
+        $baseline = memory_get_usage();
+        self::assertFalse($client->track(['userId' => 'u', 'event' => 'rejected']));
+        $allocated = memory_get_peak_usage() - $baseline;
+        self::assertLessThan(2 * 1024 * 1024, $allocated);
+        self::assertCount(1, $errors);
+        self::assertSame(401, $errors[0][0]);
+        self::assertSame(65536, strlen($errors[0][1]));
+        self::assertSame($prefix, $errors[0][1]);
+        $outcome = $client->getLastDeliveryOutcome();
+        self::assertSame(DeliveryOutcomeKind::Terminal, $outcome?->kind);
+        self::assertSame('invalid-write-key', $outcome->reason);
+        self::assertSame('Unauthorized', $outcome->statusText);
+        self::assertSame($prefix, $outcome->serverMessage);
+
+        self::assertTrue($client->track(['userId' => 'u', 'event' => 'next batch']));
+        self::assertCount(2, $this->readRecordedRequests());
+    }
+
+    /**
+     * @dataProvider consumerProvider
+     */
+    public function testChunked503PreservesHeadersWhenThePrefixEndsInsideUtf8(string $consumerType): void
+    {
+        $json = '{"padding":"' . str_repeat('x', 65535 - strlen('{"padding":"')) . '€","message":"suffix"}';
+        $first = substr($json, 0, 100);
+        $rest = substr($json, 100);
+        $wire = dechex(strlen($first)) . ";test=1\r\n" . $first . "\r\n"
+            . dechex(strlen($rest)) . "\r\n" . $rest . "\r\n0\r\n\r\n";
+        $url = $this->startFakeServer([[
+            'status' => 503,
+            'reason' => 'Busy',
+            'headers' => ['Transfer-Encoding' => 'chunked', 'Retry-After' => '2'],
+            'body' => $wire,
+        ]]);
+        $errors = [];
+        $client = new Client('wk-chunked', [
+            'consumer' => $consumerType,
+            'data_plane_url' => $url,
+            'ssl' => false,
+            'flush_at' => 1,
+            'max_retries' => 0,
+            'error_handler' => static function (int $code, string $message) use (&$errors): void {
+                $errors[] = $message;
+            },
+        ]);
+        self::assertFalse($client->track(['userId' => 'u', 'event' => 'unavailable']));
+        self::assertCount(1, $errors);
+        self::assertSame(substr($json, 0, 65536), $errors[0]);
+        $outcome = $client->getLastDeliveryOutcome();
+        self::assertSame('server-503', $outcome?->reason);
+        self::assertSame(503, $outcome->statusCode);
+        self::assertSame('Busy', $outcome->statusText);
+        self::assertNull($outcome->serverMessage);
+        self::assertSame(2000, $outcome->retryAfterMs);
+    }
+
+    /**
+     * @dataProvider consumerProvider
+     */
+    public function testIncomplete503BodyPreservesServerMessageAndRetryAfter(string $consumerType): void
+    {
+        $url = $this->startFakeServer([[
+            'status' => 503,
+            'reason' => 'Service Unavailable',
+            'headers' => ['Retry-After' => '2'],
+            'body' => '{"message":"try again later"}',
+            'truncatedContentLength' => 200,
+            'closeAfterResponse' => true,
+        ]]);
+        $client = new Client('wk-503', [
+            'consumer' => $consumerType,
+            'data_plane_url' => $url,
+            'ssl' => false,
+            'flush_at' => 1,
+            'max_retries' => 0,
+        ]);
+        self::assertFalse($client->track(['userId' => 'u', 'event' => 'unavailable']));
+        $outcome = $client->getLastDeliveryOutcome();
+        self::assertSame(DeliveryOutcomeKind::RetryExhausted, $outcome?->kind);
+        self::assertSame('server-503', $outcome->reason);
+        self::assertSame(503, $outcome->statusCode);
+        self::assertSame(2000, $outcome->retryAfterMs);
+        self::assertSame('Service Unavailable', $outcome->statusText);
+        self::assertSame('try again later', $outcome->serverMessage);
+    }
+
+    /**
+     * @dataProvider consumerProvider
+     */
     public function testTruncatedBodyAfterHeadersPreservesStatusClassification(string $consumerType): void
     {
         $url = $this->startFakeServer([
@@ -1215,7 +1324,9 @@ while (!file_exists($dir . '/stop')) {
         foreach (($step['headers'] ?? []) as $hn => $hv) {
             $headerLines[] = "{$hn}: {$hv}\r\n";
         }
-        $headerLines[] = "Content-Length: {$announcedLen}\r\n";
+        if (!isset($step['headers']['Transfer-Encoding'])) {
+            $headerLines[] = "Content-Length: {$announcedLen}\r\n";
+        }
         if ($closeAfter) {
             $headerLines[] = "Connection: close\r\n";
         }
