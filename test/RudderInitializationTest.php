@@ -318,4 +318,120 @@ class RudderInitializationTest extends TestCase
             @rmdir($tmpDir);
         }
     }
+
+    public function testSendBatchFromFileRejectsSecretWithoutValueAndPreservesInput(): void
+    {
+        $tmpDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rudder-sendbatch-bare-' . uniqid('', true);
+        self::assertTrue(mkdir($tmpDir, 0755, true));
+        $defaultLog = $tmpDir . DIRECTORY_SEPARATOR . 'analytics.log';
+        $eventLine = json_encode([
+            'type' => 'track',
+            'userId' => 'user-bare-secret',
+            'event' => 'Bare Secret',
+            'timestamp' => '2026-12-04T00:00:00Z',
+        ]) . "\n";
+        file_put_contents($defaultLog, $eventLine);
+
+        try {
+            // `--secret` followed by another option has no value. It must not take `--consumer` as the secret.
+            [$exitCode, $stdout, $stderr] = $this->runSendBatchFromFile($tmpDir, [
+                '--secret',
+                '--consumer',
+                'file',
+                '--file',
+                $defaultLog,
+            ]);
+            self::assertSame(1, $exitCode, "Expected exit code 1 (stdout=$stdout stderr=$stderr)");
+            self::assertStringContainsString('--secret', $stderr);
+            self::assertSame($eventLine, file_get_contents($defaultLog));
+            self::assertSame(['analytics.log'], array_values(array_diff(scandir($tmpDir) ?: [], ['.', '..'])));
+
+            // `--secret` as the last token has no value either.
+            [$exitCode, $stdout, $stderr] = $this->runSendBatchFromFile($tmpDir, [
+                '--consumer',
+                'file',
+                '--file',
+                $defaultLog,
+                '--secret',
+            ]);
+            self::assertSame(1, $exitCode, "Expected exit code 1 (stdout=$stdout stderr=$stderr)");
+            self::assertStringContainsString('--secret', $stderr);
+            self::assertSame($eventLine, file_get_contents($defaultLog));
+            self::assertSame(['analytics.log'], array_values(array_diff(scandir($tmpDir) ?: [], ['.', '..'])));
+        } finally {
+            foreach (glob($tmpDir . DIRECTORY_SEPARATOR . '*') ?: [] as $path) {
+                @unlink($path);
+            }
+            @rmdir($tmpDir);
+        }
+    }
+
+    /**
+     * @return array<string, array{0: string}>
+     */
+    public static function fileConsumerClassNames(): array
+    {
+        return [
+            'class name' => [File::class],
+            'class name with leading backslash' => ['\\' . File::class],
+            'file consumer subclass' => [FileConsumerSubclass::class],
+        ];
+    }
+
+    /**
+     * @dataProvider fileConsumerClassNames
+     */
+    public function testSendBatchFromFileAllowsFileConsumerClassNamesWithoutUrl(string $consumer): void
+    {
+        $tmpDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rudder-sendbatch-class-' . uniqid('', true);
+        self::assertTrue(mkdir($tmpDir, 0755, true));
+        $defaultLog = $tmpDir . DIRECTORY_SEPARATOR . 'analytics.log';
+        file_put_contents($defaultLog, json_encode([
+            'type' => 'track',
+            'userId' => 'user-file-class',
+            'event' => 'File Consumer Class No Url',
+            'timestamp' => '2026-12-04T00:00:00Z',
+        ]) . "\n");
+
+        try {
+            [$exitCode, $stdout, $stderr] = $this->runSendBatchFromFile($tmpDir, [
+                '--secret',
+                'test-secret',
+                '--consumer',
+                $consumer,
+                '--file',
+                $defaultLog,
+            ]);
+            self::assertSame(0, $exitCode, "Expected exit code 0 (stdout=$stdout stderr=$stderr)");
+            self::assertStringNotContainsString('--data_plane_url', $stderr);
+            self::assertStringContainsString('File Consumer Class No Url', (string)file_get_contents($defaultLog));
+        } finally {
+            foreach (glob($tmpDir . DIRECTORY_SEPARATOR . '*') ?: [] as $path) {
+                @unlink($path);
+            }
+            @rmdir($tmpDir);
+        }
+    }
+
+    /**
+     * Run examples/SendBatchFromFile.php with `sys_temp_dir` set to `$tmpDir`.
+     *
+     * @param array<int, string> $args
+     * @return array{0: int, 1: string, 2: string}
+     */
+    private function runSendBatchFromFile(string $tmpDir, array $args): array
+    {
+        $cmd = array_merge(
+            [PHP_BINARY, '-d', 'sys_temp_dir=' . $tmpDir, __DIR__ . '/../examples/SendBatchFromFile.php'],
+            $args
+        );
+        $proc = proc_open($cmd, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+        self::assertIsResource($proc);
+        $stdout = (string)stream_get_contents($pipes[1]);
+        $stderr = (string)stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+
+        return [proc_close($proc), $stdout, $stderr];
+    }
 }

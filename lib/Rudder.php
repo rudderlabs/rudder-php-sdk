@@ -72,9 +72,13 @@ class Rudder
     /**
      * Determine whether the selected consumer requires a data plane URL.
      *
+     * Public so that the bundled CLI examples validate options with the same rule.
+     *
+     * @internal
+     *
      * @param mixed $consumerType
      */
-    private static function consumerRequiresDataPlaneUrl($consumerType): bool
+    public static function consumerRequiresDataPlaneUrl($consumerType): bool
     {
         if ($consumerType === 'file' || $consumerType === File::class) {
             return false;

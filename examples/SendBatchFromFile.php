@@ -21,7 +21,7 @@ if (!isset($args['secret']) || empty($args['secret'])) {
     exit(1);
 }
 $selectedConsumer = $args['consumer'] ?? 'lib_curl';
-$requiresDataPlaneUrl = $selectedConsumer !== 'file' && $selectedConsumer !== \Rudder\Consumer\File::class;
+$requiresDataPlaneUrl = Rudder::consumerRequiresDataPlaneUrl($selectedConsumer);
 if ($requiresDataPlaneUrl && (!isset($args['data_plane_url']) || trim((string)$args['data_plane_url']) === '')) {
     fwrite(STDERR, "--data_plane_url must be given\n");
     exit(1);
@@ -277,6 +277,9 @@ function isDeferredOutcome(?DeliveryOutcome $outcome): bool
 /**
  * Parse CLI flags (--key value).
  *
+ * An option without a value (the last token, or followed by another `--` option) is
+ * left unset, so a bare `--secret` fails validation instead of taking the next option name.
+ *
  * @param array<int,string> $argv
  * @return array<string,string>
  */
@@ -286,7 +289,7 @@ function parse(array $argv): array
 
     foreach ($argv as $i => $iValue) {
         $arg = $iValue;
-        if (strpos($arg, '--') !== 0 || !isset($argv[$i + 1])) {
+        if (strpos($arg, '--') !== 0 || !isset($argv[$i + 1]) || strpos($argv[$i + 1], '--') === 0) {
             continue;
         }
         $ret[substr($arg, 2)] = trim($argv[$i + 1]);
