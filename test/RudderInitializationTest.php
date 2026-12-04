@@ -240,4 +240,82 @@ class RudderInitializationTest extends TestCase
             @rmdir($tmpDir);
         }
     }
+
+    public function testSendBatchFromFileAllowsFileConsumerWithoutUrlAndPreservesInputOnEmptySecret(): void
+    {
+        $tmpDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rudder-sendbatch-file2-' . uniqid('', true);
+        self::assertTrue(mkdir($tmpDir, 0755, true));
+        $defaultLog = $tmpDir . DIRECTORY_SEPARATOR . 'analytics.log';
+        $eventLine = json_encode([
+            'type' => 'track',
+            'userId' => 'user-file-2',
+            'event' => 'File Consumer No Url',
+            'timestamp' => '2026-12-03T00:00:00Z',
+        ]) . "\n";
+        file_put_contents($defaultLog, $eventLine);
+
+        $script = __DIR__ . '/../examples/SendBatchFromFile.php';
+
+        try {
+            // Empty secret must fail before rotating the input file.
+            $emptySecretCmd = [
+                PHP_BINARY,
+                '-d',
+                'sys_temp_dir=' . $tmpDir,
+                $script,
+                '--secret',
+                '',
+                '--consumer',
+                'file',
+                '--file',
+                $defaultLog,
+            ];
+            $descriptors = [1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+            $proc = proc_open($emptySecretCmd, $descriptors, $pipes);
+            self::assertIsResource($proc);
+            $stdout = stream_get_contents($pipes[1]);
+            $stderr = stream_get_contents($pipes[2]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            $exitCode = proc_close($proc);
+
+            self::assertSame(1, $exitCode, "Expected exit code 1 (stdout=$stdout stderr=$stderr)");
+            self::assertStringContainsString('--secret', (string)$stderr);
+            self::assertSame($eventLine, file_get_contents($defaultLog));
+            self::assertSame(
+                ['analytics.log'],
+                array_values(array_diff(scandir($tmpDir) ?: [], ['.', '..']))
+            );
+
+            // File consumer without --data_plane_url must succeed.
+            $fileConsumerCmd = [
+                PHP_BINARY,
+                '-d',
+                'sys_temp_dir=' . $tmpDir,
+                $script,
+                '--secret',
+                'test-secret',
+                '--consumer',
+                'file',
+                '--file',
+                $defaultLog,
+            ];
+            $proc2 = proc_open($fileConsumerCmd, $descriptors, $pipes2);
+            self::assertIsResource($proc2);
+            $stdout2 = stream_get_contents($pipes2[1]);
+            $stderr2 = stream_get_contents($pipes2[2]);
+            fclose($pipes2[1]);
+            fclose($pipes2[2]);
+            $exitCode2 = proc_close($proc2);
+
+            self::assertSame(0, $exitCode2, "Expected exit code 0 (stdout=$stdout2 stderr=$stderr2)");
+            self::assertFileExists($defaultLog);
+            self::assertStringContainsString('File Consumer No Url', (string)file_get_contents($defaultLog));
+        } finally {
+            foreach (glob($tmpDir . DIRECTORY_SEPARATOR . '*') ?: [] as $path) {
+                @unlink($path);
+            }
+            @rmdir($tmpDir);
+        }
+    }
 }

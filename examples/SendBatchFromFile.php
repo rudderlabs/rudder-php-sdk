@@ -16,11 +16,13 @@ require __DIR__ . '/../vendor/autoload.php';
 
 $args = parse($argv);
 
-if (!isset($args['secret'])) {
+if (!isset($args['secret']) || empty($args['secret'])) {
     fwrite(STDERR, "--secret must be given\n");
     exit(1);
 }
-if (!isset($args['data_plane_url']) || trim((string)$args['data_plane_url']) === '') {
+$selectedConsumer = $args['consumer'] ?? 'lib_curl';
+$requiresDataPlaneUrl = $selectedConsumer !== 'file' && $selectedConsumer !== \Rudder\Consumer\File::class;
+if ($requiresDataPlaneUrl && (!isset($args['data_plane_url']) || trim((string)$args['data_plane_url']) === '')) {
     fwrite(STDERR, "--data_plane_url must be given\n");
     exit(1);
 }
@@ -41,10 +43,13 @@ $error_handler = static function ($code, $msg) use (&$hadError): void {
 $initOptions = [
     'ssl' => ($args['ssl'] ?? 'true') !== 'false',
     'compress_request' => ($args['compress_request'] ?? 'true') !== 'false',
-    'data_plane_url' => $args['data_plane_url'],
     'debug' => true,
     'error_handler' => $error_handler,
 ];
+
+if (isset($args['data_plane_url'])) {
+    $initOptions['data_plane_url'] = $args['data_plane_url'];
+}
 
 foreach (['consumer', 'flush_at', 'max_retries', 'max_elapsed_retry_time', 'max_blocking_retry_delay'] as $optKey) {
     if (isset($args[$optKey])) {
@@ -52,11 +57,13 @@ foreach (['consumer', 'flush_at', 'max_retries', 'max_elapsed_retry_time', 'max_
     }
 }
 
-try {
-    Rudder::validateDataPlaneUrl((string)$args['data_plane_url'], $initOptions['ssl']);
-} catch (RudderException $e) {
-    fwrite(STDERR, $e->getMessage() . "\n");
-    exit(1);
+if ($requiresDataPlaneUrl || isset($args['data_plane_url'])) {
+    try {
+        Rudder::validateDataPlaneUrl((string)($args['data_plane_url'] ?? ''), $initOptions['ssl']);
+    } catch (RudderException $e) {
+        fwrite(STDERR, $e->getMessage() . "\n");
+        exit(1);
+    }
 }
 
 $file = $args['file'];
@@ -86,8 +93,8 @@ if (!rename($old, $file)) {
 try {
     Rudder::init($args['secret'], $initOptions);
 } catch (RudderException $e) {
-    @rename($file, $old);
     fwrite(STDERR, $e->getMessage() . "\n");
+    fwrite(STDERR, "the rotated file $file is kept on disk for recovery\n");
     exit(1);
 }
 
