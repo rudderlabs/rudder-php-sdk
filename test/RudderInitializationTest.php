@@ -6,7 +6,9 @@ namespace Rudder\Test;
 
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
+use Rudder\Client;
 use Rudder\Consumer\File;
+use Rudder\Consumer\LibCurl;
 use Rudder\Rudder;
 use Rudder\RudderException;
 
@@ -118,6 +120,52 @@ class RudderInitializationTest extends TestCase
             $client->setValue(null, null);
             @unlink($filename);
         }
+    }
+
+    public function testInitWarnsOnlyForNonNullHost(): void
+    {
+        $log = tempnam(sys_get_temp_dir(), 'rudder-host-warning-');
+        $previousLog = ini_set('error_log', $log);
+        try {
+            $options = ['data_plane_url' => 'https://dataplane.test', 'host' => null];
+            Rudder::init('test-key', $options);
+            self::assertSame('', file_get_contents($log));
+
+            $options['host'] = 'legacy.test';
+            Rudder::init('test-key', $options);
+            self::assertStringContainsString('host option to be deprecated', file_get_contents($log));
+        } finally {
+            ini_set('error_log', $previousLog);
+            unlink($log);
+        }
+    }
+
+    public function testCustomNonQueueConsumerCanTrackWithoutUrl(): void
+    {
+        $filename = tempnam(sys_get_temp_dir(), 'rudder-custom-consumer-');
+        $options = ['consumer' => FileConsumerSubclass::class, 'filename' => $filename];
+        try {
+            Rudder::init('test-key', $options);
+            self::assertInstanceOf(FileConsumerSubclass::class, Rudder::getConsumer());
+            self::assertTrue(Rudder::track(['userId' => 'user', 'event' => 'static']));
+
+            $client = new Client('test-key', $options);
+            self::assertTrue($client->track(['userId' => 'user', 'event' => 'direct']));
+            $events = array_map(static fn ($line) => json_decode($line, true)['event'], file($filename));
+            self::assertSame(['static', 'direct'], $events);
+        } finally {
+            unlink($filename);
+        }
+    }
+
+    public function testBareHostRequiresSslInStaticInit(): void
+    {
+        Rudder::init('test-key', ['data_plane_url' => 'dataplane.test']);
+        self::assertInstanceOf(LibCurl::class, Rudder::getConsumer());
+
+        $this->expectException(RudderException::class);
+        $this->expectExceptionMessage('protocol and SSL option values are incompatible');
+        Rudder::init('test-key', ['data_plane_url' => 'dataplane.test', 'ssl' => false]);
     }
 
     public function testSendBatchFromFileExitsNonZeroAndPreservesInputOnInvalidOrMissingUrl(): void

@@ -24,40 +24,18 @@ class Rudder
     {
         self::assert($writeKey, 'Rudder::init() requires write key');
 
-        $requiresDataPlaneUrl = self::consumerRequiresDataPlaneUrl($options['consumer'] ?? 'lib_curl');
-        $hasDataPlaneUrl = array_key_exists('data_plane_url', $options);
-        $hasHost = array_key_exists('host', $options);
-
-        if ($hasHost && ($requiresDataPlaneUrl || $options['host'] !== null)) {
+        if (isset($options['host'])) {
             $msg = 'WARNING: host option to be deprecated soon, please use new option data_plane_url';
             error_log('[Analytics] ' . $msg);
         }
 
-        if ($requiresDataPlaneUrl) {
-            if (!$hasDataPlaneUrl && !$hasHost) {
-                throw new RudderException("Rudder::init() requires a non-empty 'data_plane_url' option");
-            }
-
-            $rawDataPlaneUrl = $hasDataPlaneUrl ? $options['data_plane_url'] : $options['host'];
+        $rawDataPlaneUrl = $options['data_plane_url'] ?? $options['host'] ?? null;
+        if ($rawDataPlaneUrl !== null || self::consumerRequiresDataPlaneUrl($options['consumer'] ?? 'lib_curl')) {
             if (!is_string($rawDataPlaneUrl) || trim($rawDataPlaneUrl) === '') {
                 throw new RudderException("Rudder::init() requires a non-empty 'data_plane_url' option");
             }
 
-            $dataPlaneUrl = self::handleSSL(trim($rawDataPlaneUrl), (bool)($options['ssl'] ?? true));
-            $options['data_plane_url'] = $dataPlaneUrl;
-            $options['host'] = $dataPlaneUrl;
-        } elseif (
-            ($hasDataPlaneUrl && $options['data_plane_url'] !== null)
-            || ($hasHost && $options['host'] !== null)
-        ) {
-            $rawDataPlaneUrl = ($hasDataPlaneUrl && $options['data_plane_url'] !== null)
-                ? $options['data_plane_url']
-                : $options['host'];
-            if (!is_string($rawDataPlaneUrl) || trim($rawDataPlaneUrl) === '') {
-                throw new RudderException("Rudder::init() requires a non-empty 'data_plane_url' option");
-            }
-
-            $dataPlaneUrl = self::handleSSL(trim($rawDataPlaneUrl), (bool)($options['ssl'] ?? true));
+            $dataPlaneUrl = self::handleSSL($rawDataPlaneUrl, (bool)($options['ssl'] ?? true));
             $options['data_plane_url'] = $dataPlaneUrl;
             $options['host'] = $dataPlaneUrl;
         }

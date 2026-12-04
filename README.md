@@ -62,7 +62,7 @@ Pass `$options` to `Rudder::init()` or `new Client()`. `data_plane_url` is requi
 | Name | Type | Default value | Description |
 |:-----|:-----|:--------------|:------------|
 | `consumer` | `string` | `lib_curl` | Delivery consumer (`lib_curl`, `socket`, `file`, or deprecated `fork_curl`). |
-| `data_plane_url` | `string` | *Required* | Required for HTTP consumers (no default host). Data Plane host or URL (`http://` / `https://` prefix optional when `ssl` is set). Throws `Rudder\RudderException` when missing or empty. |
+| `data_plane_url` | `string` | *Required* | Data plane URL for HTTP consumers. With `Rudder::init()`, use a bare host or `https://` when `ssl` is true (default). When `ssl` is false, include `http://`. With `new Client()`, `ssl` selects the protocol. A missing or empty endpoint throws `Rudder\RudderException`. |
 | `debug` | `bool` | `false` | Logs consumer errors via `error_log()` (and runs deprecated `fork_curl` in the foreground when flushing). Does not change queueing; set `'flush_at' => 1` or call `Rudder::flush()` to send each event immediately. |
 | `ssl` | `bool` | `true` | Use HTTPS/SSL for HTTP delivery. |
 | `tls` | `bool\|string` | `''` | For `socket`, connect with `tls://` instead of `ssl://`. |

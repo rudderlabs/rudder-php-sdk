@@ -11,7 +11,7 @@ For general setup and options, see [README.md](./README.md).
 | Change | 2.x | 3.0 | Action Needed |
 |:-------|:----|:----|:--------------|
 | Minimum PHP version | `^7.4 \|\| ^8.0` | `^8.3` | Upgrade PHP runtime to PHP 8.3 to 8.5. |
-| `data_plane_url` | Defaulted to `hosted.rudderlabs.com` | **Required** for HTTP consumers | Pass `data_plane_url` explicitly in `Rudder::init()` and `new Client()`. Missing or empty values throw `Rudder\RudderException`. |
+| `data_plane_url` | Defaulted to `hosted.rudderlabs.com` | **Required** for HTTP consumers | Pass `data_plane_url` explicitly in `Rudder::init()` and `new Client()`. Both entry points accept the deprecated `host` alias when `data_plane_url` is omitted or null. An empty string is invalid even with a valid `host`. |
 | `vlucas/phpdotenv` | Required (`require`) | Dev-only (`require-dev`) | Require `vlucas/phpdotenv` in your application if your app loads `.env` files itself. |
 | `Rudder\Test\` namespace | `autoload` | `autoload-dev` | No impact in application code; test classes are autoloaded only in dev installs. |
 

@@ -124,13 +124,7 @@ abstract class QueueConsumer extends Consumer
             }
         }
 
-        $hasDataPlaneUrl = array_key_exists('data_plane_url', $options);
-        $hasHost = array_key_exists('host', $options);
-        if (!$hasDataPlaneUrl && !$hasHost) {
-            throw new RudderException("Missing required 'data_plane_url' option");
-        }
-
-        $rawDataPlaneUrl = $hasDataPlaneUrl ? $options['data_plane_url'] : $options['host'];
+        $rawDataPlaneUrl = $options['data_plane_url'] ?? $options['host'] ?? null;
         if (!is_string($rawDataPlaneUrl) || trim($rawDataPlaneUrl) === '') {
             throw new RudderException("Missing required 'data_plane_url' option");
         }
