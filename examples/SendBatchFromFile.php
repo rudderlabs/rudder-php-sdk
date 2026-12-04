@@ -7,19 +7,70 @@ use Rudder\Consumer\QueueConsumer;
 use Rudder\DeliveryOutcome;
 use Rudder\DeliveryOutcomeKind;
 use Rudder\Rudder;
+use Rudder\RudderException;
 
 /**
  * Require Composer autoloader.
  */
 require __DIR__ . '/../vendor/autoload.php';
 
-$args = parse($argv);
+[$args, $optionsWithoutValue] = parse($argv);
 
-if (!isset($args['secret'])) {
-    die('--secret must be given');
+// Stop before any default applies or the input file is renamed. A bare `--consumer` must not fall back to lib_curl.
+if ($optionsWithoutValue !== []) {
+    $name = $optionsWithoutValue[0];
+    fwrite(STDERR, "--$name must be given a value (use --$name=VALUE for a literal option name)\n");
+    exit(1);
 }
-if (!isset($args['file'])) {
-    die('--file must be given');
+
+if (!isset($args['secret']) || empty($args['secret'])) {
+    fwrite(STDERR, "--secret must be given\n");
+    exit(1);
+}
+$selectedConsumer = $args['consumer'] ?? 'lib_curl';
+$requiresDataPlaneUrl = Rudder::consumerRequiresDataPlaneUrl($selectedConsumer);
+if ($requiresDataPlaneUrl && (!isset($args['data_plane_url']) || trim((string)$args['data_plane_url']) === '')) {
+    fwrite(STDERR, "--data_plane_url must be given\n");
+    exit(1);
+}
+if (!isset($args['file']) || $args['file'] === '') {
+    fwrite(STDERR, "--file must be given\n");
+    exit(1);
+}
+
+$hadError = false;
+
+// Report each error. For queue consumers, the exit status depends on the final delivery
+// outcome, so an attempt that fails and then succeeds on retry does not fail the run.
+$error_handler = static function ($code, $msg) use (&$hadError): void {
+    $hadError = true;
+    fwrite(STDERR, "$code: $msg\n");
+};
+
+$initOptions = [
+    'ssl' => ($args['ssl'] ?? 'true') !== 'false',
+    'compress_request' => ($args['compress_request'] ?? 'true') !== 'false',
+    'debug' => true,
+    'error_handler' => $error_handler,
+];
+
+if (isset($args['data_plane_url'])) {
+    $initOptions['data_plane_url'] = $args['data_plane_url'];
+}
+
+foreach (['consumer', 'flush_at', 'max_retries', 'max_elapsed_retry_time', 'max_blocking_retry_delay'] as $optKey) {
+    if (isset($args[$optKey])) {
+        $initOptions[$optKey] = $optKey === 'consumer' ? $args[$optKey] : (int)$args[$optKey];
+    }
+}
+
+if ($requiresDataPlaneUrl || isset($args['data_plane_url'])) {
+    try {
+        Rudder::validateDataPlaneUrl((string)($args['data_plane_url'] ?? ''), $initOptions['ssl']);
+    } catch (RudderException $e) {
+        fwrite(STDERR, $e->getMessage() . "\n");
+        exit(1);
+    }
 }
 
 $file = $args['file'];
@@ -44,6 +95,19 @@ $originalPerms = fileperms($old) & 0777;
 if (!rename($old, $file)) {
     print("error renaming from $old to $file\n");
     exit(1);
+}
+
+try {
+    Rudder::init($args['secret'], $initOptions);
+} catch (RudderException $e) {
+    fwrite(STDERR, $e->getMessage() . "\n");
+    fwrite(STDERR, "the rotated file $file is kept on disk for recovery\n");
+    exit(1);
+}
+
+$consumer = Rudder::getConsumer();
+if ($consumer instanceof QueueConsumer) {
+    $consumer->trackDeliveredMessageIds();
 }
 
 $contents = @file_get_contents($file);
@@ -102,35 +166,6 @@ foreach ($lines as $rawLine) {
 }
 
 $total = count($records);
-$hadError = false;
-
-// Report each error. For queue consumers, the exit status depends on the final delivery
-// outcome, so an attempt that fails and then succeeds on retry does not fail the run.
-$error_handler = static function ($code, $msg) use (&$hadError): void {
-    $hadError = true;
-    fwrite(STDERR, "$code: $msg\n");
-};
-
-$initOptions = [
-    'ssl' => ($args['ssl'] ?? 'true') !== 'false',
-    'compress_request' => ($args['compress_request'] ?? 'true') !== 'false',
-    'data_plane_url' => $args['data_plane_url'] ?? 'hosted.rudderlabs.com',
-    'debug' => true,
-    'error_handler' => $error_handler,
-];
-
-foreach (['consumer', 'flush_at', 'max_retries', 'max_elapsed_retry_time', 'max_blocking_retry_delay'] as $optKey) {
-    if (isset($args[$optKey])) {
-        $initOptions[$optKey] = $optKey === 'consumer' ? $args[$optKey] : (int)$args[$optKey];
-    }
-}
-
-Rudder::init($args['secret'], $initOptions);
-
-$consumer = Rudder::getConsumer();
-if ($consumer instanceof QueueConsumer) {
-    $consumer->trackDeliveredMessageIds();
-}
 
 $currentBatch = [];
 $nextIndex = 0;
@@ -247,22 +282,67 @@ function isDeferredOutcome(?DeliveryOutcome $outcome): bool
 }
 
 /**
- * Parse CLI flags (--key value).
+ * Parse CLI flags: `--name value` or `--name=value`.
+ *
+ * In the `--name value` form, the next token is the value unless it is another option of this script
+ * (for example `--consumer`). So `--file --events.log` reads the file `--events.log`, while a bare
+ * `--secret --consumer file` reports `secret` as an option without a value. Use `--secret=--consumer`
+ * for a value that is an option name.
  *
  * @param array<int,string> $argv
- * @return array<string,string>
+ * @return array{0: array<string,string>, 1: list<string>} the values, and the options given without a value
  */
 function parse(array $argv): array
 {
-    $ret = [];
+    $knownOptions = [
+        'secret',
+        'data_plane_url',
+        'file',
+        'consumer',
+        'ssl',
+        'compress_request',
+        'flush_at',
+        'max_retries',
+        'max_elapsed_retry_time',
+        'max_blocking_retry_delay',
+    ];
+    $optionName = static function (string $token): ?string {
+        if (strpos($token, '--') !== 0) {
+            return null;
+        }
+        $name = substr($token, 2);
+        $equals = strpos($name, '=');
 
-    foreach ($argv as $i => $iValue) {
-        $arg = $iValue;
-        if (strpos($arg, '--') !== 0 || !isset($argv[$i + 1])) {
+        return $equals === false ? $name : substr($name, 0, $equals);
+    };
+
+    $values = [];
+    $withoutValue = [];
+    $count = count($argv);
+    for ($i = 1; $i < $count; $i++) {
+        $token = $argv[$i];
+        $name = $optionName($token);
+        if ($name === null || $name === '') {
             continue;
         }
-        $ret[substr($arg, 2)] = trim($argv[$i + 1]);
+        $equals = strpos($token, '=');
+        if ($equals !== false) {
+            $value = trim(substr($token, $equals + 1));
+            if ($value === '') {
+                $withoutValue[] = $name;
+            } else {
+                $values[$name] = $value;
+            }
+            continue;
+        }
+        $next = $argv[$i + 1] ?? null;
+        if ($next === null || trim($next) === '' || in_array($optionName($next), $knownOptions, true)) {
+            $withoutValue[] = $name;
+            continue;
+        }
+        $values[$name] = trim($next);
+        $i++;
     }
 
-    return $ret;
+    return [$values, $withoutValue];
 }

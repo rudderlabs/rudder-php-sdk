@@ -36,6 +36,9 @@ class RetryTestConsumer extends QueueConsumer
         if (!array_key_exists('compress_request', $options)) {
             $options['compress_request'] = false;
         }
+        if (!array_key_exists('data_plane_url', $options) && !array_key_exists('host', $options)) {
+            $options['data_plane_url'] = 'https://dataplane.test';
+        }
 
         parent::__construct($secret, $options);
         $this->flush_interval_in_mills = 0;
