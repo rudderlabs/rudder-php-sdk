@@ -387,7 +387,7 @@ class Socket extends QueueConsumer
             }
             $line .= $byte;
             if ($byte === "\n") {
-                if (preg_match('/^([0-9a-f]+)(?:;[^\r\n]*)?\r\n$/iD', $line, $match) !== 1) {
+                if (preg_match('/^([0-9a-f]+)(?:[ \t]*;[^\r\n]*)?\r\n$/iD', $line, $match) !== 1) {
                     break;
                 }
 

@@ -777,7 +777,7 @@ abstract class QueueConsumer extends Consumer
                 );
 
                 if ($result->headersComplete) {
-                    $this->handleError($result->statusCode, $result->errorMessage);
+                    $this->reportDeliveryError($result->statusCode, $result->errorMessage);
                 }
 
                 return false;
@@ -971,10 +971,21 @@ abstract class QueueConsumer extends Consumer
             serverMessage: $serverMessage
         );
         if ($shouldReportError) {
-            $this->handleError($statusCode ?? $errorCode, $errorMessage);
+            $this->reportDeliveryError($statusCode ?? $errorCode, $errorMessage);
         }
 
         return false;
+    }
+
+    private function reportDeliveryError(int $code, string $message): void
+    {
+        // A handler can send another event and inspect that nested outcome.
+        $outerOutcome = $this->lastDeliveryOutcome;
+        try {
+            $this->handleError($code, $message);
+        } finally {
+            $this->lastDeliveryOutcome = $outerOutcome;
+        }
     }
 
     /**

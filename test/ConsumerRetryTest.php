@@ -245,6 +245,25 @@ class ConsumerRetryTest extends TestCase
         self::assertSame('client-unknown', $unknownTransport->reason);
     }
 
+    public function testReentrantHandlerPreservesOuterFailure(): void
+    {
+        foreach ([401, 503] as $status) {
+            $consumer = new RetryTestConsumer('reentrant', [
+                'flush_at' => 1,
+                'max_retries' => 0,
+                'error_handler' => static function () use (&$consumer, $status): void {
+                    self::assertSame($status, $consumer->getLastDeliveryOutcome()?->statusCode);
+                    self::assertTrue($consumer->track(['userId' => 'u', 'event' => 'inner']));
+                    self::assertSame(200, $consumer->getLastDeliveryOutcome()?->statusCode);
+                },
+            ]);
+            $consumer->enqueueTransportStep(TransportResult::httpResponse($status, [], 'outer failure'));
+            $consumer->enqueueTransportStep(TransportResult::httpResponse(200, [], 'ok'));
+            self::assertFalse($consumer->track(['userId' => 'u', 'event' => 'outer']));
+            self::assertSame($status, $consumer->getLastDeliveryOutcome()?->statusCode);
+        }
+    }
+
     public function testTransportFailureAfter503HasOnlyTheFinalAttemptDetails(): void
     {
         $consumer = new RetryTestConsumer('retry-then-timeout', ['flush_at' => 1, 'max_retries' => 1]);

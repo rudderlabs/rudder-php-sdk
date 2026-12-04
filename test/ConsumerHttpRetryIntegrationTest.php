@@ -398,7 +398,7 @@ class ConsumerHttpRetryIntegrationTest extends TestCase
         $json = '{"padding":"' . str_repeat('x', 65535 - strlen('{"padding":"')) . '€","message":"suffix"}';
         $first = substr($json, 0, 100);
         $rest = substr($json, 100);
-        $wire = dechex(strlen($first)) . ";test=1\r\n" . $first . "\r\n"
+        $wire = dechex(strlen($first)) . " \t;test=1\r\n" . $first . "\r\n"
             . dechex(strlen($rest)) . "\r\n" . $rest . "\r\n0\r\n\r\n";
         $url = $this->startFakeServer([[
             'status' => 503,
