@@ -325,7 +325,7 @@ class ConsumerRetryTest extends TestCase
 
     public function testMonotonicClockUses32BitSafeHrtimeTupleRelativeToProcessStart(): void
     {
-        $clockProbe = new class ('clock-key') extends QueueConsumer {
+        $clockProbe = new class ('clock-key', ['data_plane_url' => 'https://dataplane.test']) extends QueueConsumer {
             public function flushBatch(array $batch): bool
             {
                 return true;

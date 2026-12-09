@@ -279,6 +279,7 @@ class QueueConsumerSizeOptionsTest extends TestCase
     public function testClientForwardsSizeOptionsToConsumer(): void
     {
         $client = new Client('secret', [
+            'data_plane_url' => 'https://dataplane.test',
             'max_item_size_bytes' => 64000,
             'max_queue_size_bytes' => 1048576,
         ]);
@@ -473,6 +474,10 @@ class QueueConsumerSizeOptionsTest extends TestCase
      */
     private function createConsumer(array $options = []): QueueConsumer
     {
+        if (!array_key_exists('data_plane_url', $options) && !array_key_exists('host', $options)) {
+            $options['data_plane_url'] = 'https://dataplane.test';
+        }
+
         return new class ('secret', $options) extends QueueConsumer {
             protected string $type = 'TestQueue';
 

@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Rudder\Test;
 
+use donatj\MockWebServer\MockWebServer;
+use donatj\MockWebServer\Response;
 use Dotenv\Dotenv;
 use Exception;
 use PHPUnit\Framework\TestCase;
@@ -12,6 +14,7 @@ use RuntimeException;
 
 class ConsumerSocketTest extends TestCase
 {
+    protected static MockWebServer $server;
     private Client $client;
 
     public static function setUpBeforeClass(): void
@@ -20,15 +23,28 @@ class ConsumerSocketTest extends TestCase
         $dotenv = Dotenv::createImmutable(__DIR__ . '/../');
         $dotenv->load();
         date_default_timezone_set('UTC');
+
+        self::$server = new MockWebServer();
+        self::$server->start();
+        self::$server->setResponseOfPath('/v1/batch', new Response(
+            'OK',
+            ['Cache-Control' => 'no-cache'],
+            200
+        ));
     }
 
     public function setUp(): void
     {
         $__WRITE_KEY__ = $_ENV['WRITE_KEY'];
+        $__DATAPLANE_URL__ = self::$server->getServerRoot();
 
         $this->client = new Client(
             $__WRITE_KEY__,
-            ['consumer' => 'socket']
+            [
+                'consumer'       => 'socket',
+                'ssl'            => false,
+                'data_plane_url' => $__DATAPLANE_URL__,
+            ]
         );
     }
 
@@ -117,12 +133,15 @@ class ConsumerSocketTest extends TestCase
     public function testShortTimeout(): void
     {
         $__WRITE_KEY__ = $_ENV['WRITE_KEY'];
+        $__DATAPLANE_URL__ = self::$server->getServerRoot();
 
         $client = new Client(
             $__WRITE_KEY__,
             [
-                'timeout'  => 0.01,
-                'consumer' => 'socket',
+                'timeout'        => 0.01,
+                'consumer'       => 'socket',
+                'ssl'            => false,
+                'data_plane_url' => $__DATAPLANE_URL__,
             ]
         );
 
@@ -150,31 +169,54 @@ class ConsumerSocketTest extends TestCase
     public function testDebugProblems(): void
     {
         $__WRITE_KEY__ = $_ENV['WRITE_KEY'];
+        $__DATAPLANE_URL__ = self::$server->getServerRoot();
 
+        self::$server->setResponseOfPath('/v1/batch', new Response(
+            'Bad Request',
+            ['Cache-Control' => 'no-cache'],
+            400
+        ));
+
+        $called = false;
         $options = [
-            'debug'         => true,
-            'consumer'      => 'socket',
-            'error_handler' => function ($errno, $errmsg) {
+            'debug'          => true,
+            'consumer'       => 'socket',
+            'ssl'            => false,
+            'data_plane_url' => $__DATAPLANE_URL__,
+            'error_handler'  => function ($errno, $errmsg) use (&$called) {
+                $called = true;
                 if ($errno < 400 || $errno >= 500) {
                     throw new Exception('Expected a 4xx error, got ' . $errno);
                 }
             },
         ];
 
-        $client = new Client($__WRITE_KEY__, $options);
+        try {
+            $client = new Client($__WRITE_KEY__, $options);
 
-        // Should error out with debug on.
-        self::assertTrue($client->track(['user_id' => 'some-user', 'event' => 'Socket PHP Event']));
-        $client->__destruct();
+            // Should error out with debug on.
+            self::assertTrue($client->track(['user_id' => 'some-user', 'event' => 'Socket PHP Event']));
+            $client->__destruct();
+            self::assertTrue($called);
+        } finally {
+            self::$server->setResponseOfPath('/v1/batch', new Response(
+                'OK',
+                ['Cache-Control' => 'no-cache'],
+                200
+            ));
+        }
     }
 
     public function testLargeMessage(): void
     {
         $__WRITE_KEY__ = $_ENV['WRITE_KEY'];
+        $__DATAPLANE_URL__ = self::$server->getServerRoot();
 
         $options = [
-            'debug'    => true,
-            'consumer' => 'socket',
+            'debug'          => true,
+            'consumer'       => 'socket',
+            'ssl'            => false,
+            'data_plane_url' => $__DATAPLANE_URL__,
         ];
 
         $client = new Client($__WRITE_KEY__, $options);
@@ -197,10 +239,13 @@ class ConsumerSocketTest extends TestCase
     public function testLargeMessageSizeError(): void
     {
         $__WRITE_KEY__ = $_ENV['WRITE_KEY'];
+        $__DATAPLANE_URL__ = self::$server->getServerRoot();
 
         $options = [
-            'debug'    => true,
-            'consumer' => 'socket',
+            'debug'          => true,
+            'consumer'       => 'socket',
+            'ssl'            => false,
+            'data_plane_url' => $__DATAPLANE_URL__,
         ];
 
         $client = new Client($__WRITE_KEY__, $options);
@@ -242,5 +287,6 @@ class ConsumerSocketTest extends TestCase
 
     public static function tearDownAfterClass(): void
     {
+        self::$server->stop();
     }
 }

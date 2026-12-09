@@ -1,16 +1,17 @@
 # Migrating from RudderStack PHP SDK 2.x to 3.0
 
-RudderStack PHP SDK `v3.0.0` raises the runtime floor to PHP 8.3, implements the unified RudderStack `http-error-retry` specification across `lib_curl` and `socket`, adds structured delivery outcomes (`DeliveryOutcome`), enforces strict drop-newest queue-full reporting, and deprecates `fork_curl` for removal in v4.0.
+RudderStack PHP SDK `v3.0.0` raises the runtime floor to PHP 8.3, requires an explicit `data_plane_url` (removing the `hosted.rudderlabs.com` default), implements the unified RudderStack `http-error-retry` specification across `lib_curl` and `socket`, adds structured delivery outcomes (`DeliveryOutcome`), enforces strict drop-newest queue-full reporting, and deprecates `fork_curl` for removal in v4.0.
 
 For general setup and options, see [README.md](./README.md).
 
 ---
 
-## 1. Runtime & Dependency Requirements
+## 1. Runtime, Initialization & Dependency Requirements
 
 | Change | 2.x | 3.0 | Action Needed |
 |:-------|:----|:----|:--------------|
 | Minimum PHP version | `^7.4 \|\| ^8.0` | `^8.3` | Upgrade PHP runtime to PHP 8.3 to 8.5. |
+| `data_plane_url` | Defaulted to `hosted.rudderlabs.com` | **Required** for HTTP consumers | Pass `data_plane_url` explicitly in `Rudder::init()` and `new Client()`. Both entry points accept the deprecated `host` alias when `data_plane_url` is omitted or null. An empty string is invalid even with a valid `host`. |
 | `vlucas/phpdotenv` | Required (`require`) | Dev-only (`require-dev`) | Require `vlucas/phpdotenv` in your application if your app loads `.env` files itself. |
 | `Rudder\Test\` namespace | `autoload` | `autoload-dev` | No impact in application code; test classes are autoloaded only in dev installs. |
 
@@ -49,6 +50,7 @@ Rudder::init('YOUR_WRITE_KEY', [
 
 ```php
 Rudder::init('YOUR_WRITE_KEY', [
+    'data_plane_url'            => 'https://your-dataplane-url.example',
     'consumer'                  => 'lib_curl',
     'max_retries'               => 5,
     'max_elapsed_retry_time'    => 30000,

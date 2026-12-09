@@ -30,6 +30,7 @@ class RetrySocketConsumer extends Socket
             $secret,
             array_merge(
                 [
+                    'data_plane_url' => 'https://dataplane.test',
                     'compress_request' => false,
                     'max_retries' => 1,
                     'retry_base_delay' => 0,
