@@ -52,7 +52,7 @@ class ConsumerSocketRetryTest extends TestCase
         $consumer->queueResponse(400, [], 'Bad request');
 
         self::assertFalse($consumer->flushBatch([self::message()]));
-        self::assertSame([[400, 'Bad Request']], $reportedErrors);
+        self::assertSame([[400, 'Bad request']], $reportedErrors);
     }
 
     public function testCompressesRequestBody(): void

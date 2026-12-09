@@ -137,6 +137,12 @@ if ($outcome !== null && $outcome->kind !== DeliveryOutcomeKind::Success) {
 }
 ```
 
+For HTTP failures, `$outcome->statusText` contains the reason phrase when the server sends one.
+`$outcome->serverMessage` contains the JSON string field `message` or the available UTF-8 response text.
+Both transports use at most the first 65,536 body bytes. An empty body or a prefix with invalid UTF-8
+leaves `serverMessage` null. The `error_handler` callback receives the raw body prefix when available
+and the status text when the body is empty.
+
 ### Accessing the Active Consumer (`Rudder::getConsumer()`)
 
 Use `Rudder::getConsumer()` (or `$client->getConsumer()`) to inspect the active `Rudder\Consumer` instance directly. For `QueueConsumer` implementations (`lib_curl`, `socket`, `fork_curl`), you can call:
