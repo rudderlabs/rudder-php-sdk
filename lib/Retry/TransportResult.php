@@ -9,6 +9,8 @@ namespace Rudder\Retry;
  */
 final class TransportResult
 {
+    public const MAX_BODY_BYTES = 65536;
+
     /**
      * @param array<string,string> $headers
      */
@@ -46,6 +48,21 @@ final class TransportResult
             false,
             false
         );
+    }
+
+    public function serverMessage(): ?string
+    {
+        if ($this->body === '' || preg_match('//u', $this->body) !== 1) {
+            return null;
+        }
+
+        if (!str_starts_with(ltrim($this->body), '{')) {
+            return $this->body;
+        }
+
+        $decoded = json_decode($this->body, true);
+
+        return is_array($decoded) && is_string($decoded['message'] ?? null) ? $decoded['message'] : $this->body;
     }
 
     public static function transportFailure(

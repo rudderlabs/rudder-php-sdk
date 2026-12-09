@@ -16,7 +16,9 @@ final class DeliveryOutcome
         public readonly int $attempts,
         public readonly int $elapsedMs,
         public readonly ?int $retryAfterMs = null,
-        public readonly ?int $nextDelayMs = null
+        public readonly ?int $nextDelayMs = null,
+        public readonly ?string $statusText = null,
+        public readonly ?string $serverMessage = null
     ) {
     }
 }

@@ -96,8 +96,8 @@ class Socket extends QueueConsumer
             return TransportResult::httpResponse(
                 413,
                 [],
-                'Payload size is larger than 512KB',
-                'Payload Too Large',
+                '',
+                '',
                 'Payload size is larger than 512KB'
             );
         }
@@ -305,9 +305,8 @@ class Socket extends QueueConsumer
         }
 
         $body = $this->readResponseBody($socket, $statusCode, $headers);
-        $errorMessage = $statusReason !== '' ? $statusReason : $body;
 
-        return TransportResult::httpResponse($statusCode, $headers, $body, $statusReason, $errorMessage);
+        return TransportResult::httpResponse($statusCode, $headers, $body, $statusReason);
     }
 
     /**
@@ -320,52 +319,83 @@ class Socket extends QueueConsumer
             return '';
         }
 
-        $maxBodyBytes = 65536;
-        $body = '';
-
-        if (isset($headers['content-length']) && preg_match('/^\d+$/', $headers['content-length']) === 1) {
-            $remaining = min((int)$headers['content-length'], $maxBodyBytes);
-            while ($remaining > 0 && !feof($socket)) {
-                if (!$this->applyRemainingStreamTimeout($socket)) {
-                    $this->logBodyReadTimeout($statusCode);
+        $limit = TransportResult::MAX_BODY_BYTES;
+        if (strtolower($headers['transfer-encoding'] ?? '') === 'chunked') {
+            $body = '';
+            while (strlen($body) < $limit) {
+                $size = $this->readChunkSize($socket, $statusCode);
+                if ($size === 0) {
                     break;
                 }
 
-                $chunk = @fread($socket, $remaining);
-                if ($chunk === false || $chunk === '') {
-                    $meta = stream_get_meta_data($socket);
-                    if ((bool)($meta['timed_out'] ?? false)) {
-                        $this->logBodyReadTimeout($statusCode);
-                    }
+                $part = $this->readBodyBytes($socket, min($size, $limit - strlen($body)), $statusCode);
+                $body .= $part;
+                if (strlen($body) === $limit || strlen($part) < $size) {
                     break;
                 }
-                $body .= $chunk;
-                $remaining -= strlen($chunk);
+                if ($this->readBodyBytes($socket, 2, $statusCode) !== "\r\n") {
+                    break;
+                }
             }
 
             return $body;
         }
 
-        if (isset($headers['connection']) && strtolower($headers['connection']) === 'close') {
-            while (strlen($body) < $maxBodyBytes && !feof($socket)) {
-                if (!$this->applyRemainingStreamTimeout($socket)) {
-                    $this->logBodyReadTimeout($statusCode);
-                    break;
-                }
+        if (isset($headers['content-length']) && preg_match('/^\d+$/D', $headers['content-length']) === 1) {
+            $limit = min($limit, (int)$headers['content-length']);
+        }
 
-                $chunk = @fread($socket, min(8192, $maxBodyBytes - strlen($body)));
-                if ($chunk === false || $chunk === '') {
-                    $meta = stream_get_meta_data($socket);
-                    if ((bool)($meta['timed_out'] ?? false)) {
-                        $this->logBodyReadTimeout($statusCode);
-                    }
-                    break;
-                }
-                $body .= $chunk;
+        return $this->readBodyBytes($socket, $limit, $statusCode);
+    }
+
+    /**
+     * @param resource $socket
+     */
+    private function readBodyBytes($socket, int $length, int $statusCode): string
+    {
+        $body = '';
+        while (strlen($body) < $length) {
+            if (!$this->applyRemainingStreamTimeout($socket)) {
+                $this->logBodyReadTimeout($statusCode);
+                break;
             }
+
+            $chunk = @fread($socket, min(8192, $length - strlen($body)));
+            if ($chunk === false || $chunk === '') {
+                if (stream_get_meta_data($socket)['timed_out']) {
+                    $this->logBodyReadTimeout($statusCode);
+                }
+                break;
+            }
+            $body .= $chunk;
         }
 
         return $body;
+    }
+
+    /**
+     * Read a bounded chunk-size line under the same deadline as the payload.
+     * @param resource $socket
+     */
+    private function readChunkSize($socket, int $statusCode): int
+    {
+        $line = '';
+        while (strlen($line) < 8192) {
+            $byte = $this->readBodyBytes($socket, 1, $statusCode);
+            if ($byte === '') {
+                break;
+            }
+            $line .= $byte;
+            if ($byte === "\n") {
+                if (preg_match('/^([0-9a-f]+)(?:[ \t]*;[^\r\n]*)?\r\n$/iD', $line, $match) !== 1) {
+                    break;
+                }
+
+                return (int)min(TransportResult::MAX_BODY_BYTES, hexdec($match[1]));
+            }
+        }
+
+        return 0;
     }
 
     private function logBodyReadTimeout(int $statusCode): void
