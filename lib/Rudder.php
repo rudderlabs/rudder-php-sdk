@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Rudder;
 
 use Rudder\Consumer\Consumer;
+use Rudder\Consumer\File;
+use Rudder\Consumer\QueueConsumer;
 
 class Rudder
 {
@@ -14,33 +16,62 @@ class Rudder
      * Initializes the default client to use. Uses the libcurl consumer by default.
      *
      * @param string $writeKey your project's write key
-     * @param array $options passed straight to the client
+     * @param array $options passed straight to the client; must include 'data_plane_url' for HTTP consumers
      *
      * @throws RudderException
      */
     public static function init(string $writeKey, array $options = []): void
     {
         self::assert($writeKey, 'Rudder::init() requires write key');
-        $dataPlaneUrl = 'hosted.rudderlabs.com';
 
         if (isset($options['host'])) {
-            $dataPlaneUrl = self::handleSSL($options['host'], $options['ssl'] ?? true);
             $msg = 'WARNING: host option to be deprecated soon, please use new option data_plane_url';
             error_log('[Analytics] ' . $msg);
         }
 
-        if (isset($options['data_plane_url'])) {
-            $dataPlaneUrl = self::handleSSL($options['data_plane_url'], $options['ssl'] ?? true);
-        }
+        $rawDataPlaneUrl = $options['data_plane_url'] ?? $options['host'] ?? null;
+        if ($rawDataPlaneUrl !== null || self::consumerRequiresDataPlaneUrl($options['consumer'] ?? 'lib_curl')) {
+            if (!is_string($rawDataPlaneUrl) || trim($rawDataPlaneUrl) === '') {
+                throw new RudderException("Rudder::init() requires a non-empty 'data_plane_url' option");
+            }
 
-        $options['data_plane_url'] = $dataPlaneUrl;
-        $options['host'] = $dataPlaneUrl;
+            $dataPlaneUrl = self::handleSSL($rawDataPlaneUrl, (bool)($options['ssl'] ?? true));
+            $options['data_plane_url'] = $dataPlaneUrl;
+            $options['host'] = $dataPlaneUrl;
+        }
 
         self::$client = new Client($writeKey, $options);
 
         if (!function_exists('json_encode')) {
             throw new RudderException('Rudder needs the JSON PHP extension.');
         }
+    }
+
+    /**
+     * Determine whether the selected consumer requires a data plane URL.
+     *
+     * Public so that the bundled CLI examples validate options with the same rule.
+     *
+     * @internal
+     *
+     * @param mixed $consumerType
+     */
+    public static function consumerRequiresDataPlaneUrl($consumerType): bool
+    {
+        if ($consumerType === 'file' || $consumerType === File::class) {
+            return false;
+        }
+
+        if (
+            is_string($consumerType)
+            && class_exists($consumerType)
+            && is_subclass_of($consumerType, Consumer::class)
+            && !is_subclass_of($consumerType, QueueConsumer::class)
+        ) {
+            return false;
+        }
+
+        return true;
     }
 
     /**
@@ -227,6 +258,16 @@ class Rudder
     }
 
     /**
+     * Validate and normalize a data plane URL against the SSL setting.
+     *
+     * @throws RudderException
+     */
+    public static function validateDataPlaneUrl(string $data_plane_url, bool $ssl = true): string
+    {
+        return self::handleSSL($data_plane_url, $ssl);
+    }
+
+    /**
      *
      * Rudder
      * checks the dataplane url format only is ssl key is present
@@ -237,18 +278,26 @@ class Rudder
      */
     private static function handleSSL(string $data_plane_url, bool $ssl): string
     {
-        $urlComponentArray = parse_url($data_plane_url);
-
-        if (!(isset($urlComponentArray['scheme']))) {
-            $data_plane_url = 'https://' . $data_plane_url ;
+        $trimmed = trim($data_plane_url);
+        if ($trimmed === '' || preg_match('(^https?://$)i', $trimmed) === 1) {
+            throw new RudderException("'data_plane_url' input is invalid");
         }
 
-        if (filter_var($data_plane_url, FILTER_VALIDATE_URL)) {
+        $urlComponentArray = parse_url($trimmed);
+        if (!is_array($urlComponentArray)) {
+            throw new RudderException("'data_plane_url' input is invalid");
+        }
+
+        if (!(isset($urlComponentArray['scheme']))) {
+            $trimmed = 'https://' . $trimmed;
+        }
+
+        if (filter_var($trimmed, FILTER_VALIDATE_URL)) {
             $protocol = 'https';
-            if (isset($ssl) && $ssl == false) {
+            if ($ssl === false) {
                 $protocol = 'http';
             }
-            $urlWithoutProtocol = self::handleUrl($data_plane_url, $protocol);
+            $urlWithoutProtocol = self::handleUrl($trimmed, $protocol);
             return $urlWithoutProtocol;
         } else {
             // log error

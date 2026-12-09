@@ -10,6 +10,7 @@ use donatj\MockWebServer\ResponseStack;
 use Dotenv\Dotenv;
 use PHPUnit\Framework\TestCase;
 use Rudder\Client;
+use Rudder\Rudder;
 use RuntimeException;
 
 class ConsumerLibCurlTest extends TestCase
@@ -34,6 +35,43 @@ class ConsumerLibCurlTest extends TestCase
 
     public function setUp(): void
     {
+    }
+
+    public static function entryPoints(): array
+    {
+        return ['Rudder::init' => [true], 'new Client' => [false]];
+    }
+
+    /**
+     * @dataProvider entryPoints
+     */
+    public function testDataPlaneUrlRoutesToConfiguredEndpoint(bool $static): void
+    {
+        $path = '/workspace/v1/batch';
+        $endpoint = self::$server->getServerRoot() . '/workspace';
+        self::$server->setResponseOfPath($path, new Response('OK', [], 200));
+        $cases = [
+            'legacy host only' => ['host' => $endpoint],
+            'padded URL' => ['data_plane_url' => " $endpoint \n"],
+            'URL takes precedence' => ['data_plane_url' => $endpoint, 'host' => 'http://127.0.0.1:1'],
+            'null URL with legacy host' => ['data_plane_url' => null, 'host' => $endpoint],
+        ];
+        foreach ($cases as $event => $options) {
+            $options += ['ssl' => false, 'flush_at' => 1, 'compress_request' => false, 'max_retries' => 0];
+            $message = ['userId' => 'user', 'event' => $event];
+            if ($static) {
+                Rudder::init('test-key', $options);
+                self::assertTrue(Rudder::track($message), $event);
+            } else {
+                $client = new Client('test-key', $options);
+                self::assertTrue($client->track($message), $event);
+            }
+
+            $request = self::$server->getLastRequest();
+            self::assertSame($path, $request?->getRequestUri(), $event);
+            $payload = json_decode($request->getInput(), true, 512, JSON_THROW_ON_ERROR);
+            self::assertSame($event, $payload['batch'][0]['event']);
+        }
     }
 
     public function testTrack(): void

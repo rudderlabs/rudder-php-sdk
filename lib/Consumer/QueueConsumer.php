@@ -12,6 +12,7 @@ use Rudder\Retry\DeliveryDecision;
 use Rudder\Retry\RetryConfig;
 use Rudder\Retry\RetryPolicy;
 use Rudder\Retry\TransportResult;
+use Rudder\RudderException;
 
 abstract class QueueConsumer extends Consumer
 {
@@ -28,7 +29,7 @@ abstract class QueueConsumer extends Consumer
     protected int $max_batch_size_bytes = 512000; //500kb
     protected int $max_item_size_bytes = 32000; // 32kb
     protected RetryConfig $retryConfig;
-    protected string $host = 'hosted.rudderlabs.com';
+    protected string $host = '';
     protected bool $compress_request = true;
     protected int $flush_interval_in_mills = 10000; //frequency in milliseconds to send data, default 10
     protected int $curl_timeout = 0; // by default this is infinite
@@ -123,13 +124,16 @@ abstract class QueueConsumer extends Consumer
             }
         }
 
-        if (isset($options['host'])) {
-            $this->host = preg_replace('(^https?://)i', '', $options['host']);
+        $rawDataPlaneUrl = $options['data_plane_url'] ?? $options['host'] ?? null;
+        if (!is_string($rawDataPlaneUrl) || trim($rawDataPlaneUrl) === '') {
+            throw new RudderException("Missing required 'data_plane_url' option");
         }
 
-        if (isset($options['data_plane_url'])) {
-            $this->host = preg_replace('(^https?://)i', '', $options['data_plane_url']);
+        $normalizedHost = trim((string)preg_replace('(^https?://)i', '', trim($rawDataPlaneUrl)));
+        if ($normalizedHost === '') {
+            throw new RudderException("Missing required 'data_plane_url' option");
         }
+        $this->host = $normalizedHost;
 
         if (isset($options['compress_request'])) {
             $this->compress_request = (bool)$options['compress_request'];
