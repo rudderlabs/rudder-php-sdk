@@ -53,8 +53,8 @@ class ForkCurl extends QueueConsumer
 
             if ($exit !== 0) {
                 $output = implode(PHP_EOL, $output);
-                $this->handleError($exit, $output);
                 $this->lastDeliveryOutcome = null;
+                $this->handleError($exit, $output);
                 return false;
             }
 
@@ -113,6 +113,7 @@ class ForkCurl extends QueueConsumer
         }
 
         if ($exit !== 0) {
+            $this->lastDeliveryOutcome = null;
             $this->handleError($exit, implode(PHP_EOL, $output));
 
             return false;
@@ -124,6 +125,7 @@ class ForkCurl extends QueueConsumer
 
         $statusCode = (int)trim((string)end($output));
         if (!$this->isSuccessStatusCode($statusCode)) {
+            $this->lastDeliveryOutcome = null;
             $this->handleError($statusCode, "Unexpected HTTP status code $statusCode");
 
             return false;
