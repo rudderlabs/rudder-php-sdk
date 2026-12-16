@@ -302,6 +302,7 @@ abstract class QueueConsumer extends Consumer
                 if (strlen(serialize($batch)) >= $this->max_batch_size_bytes) {
                     $msg = 'Batch size is larger than 512KB';
                     error_log('[Analytics][' . $this->type . '] ' . $msg);
+                    $this->lastDeliveryOutcome = null;
 
                     return false;
                 }
@@ -359,6 +360,7 @@ abstract class QueueConsumer extends Consumer
         if ($encodedItem === false) {
             $msg = 'Failed to encode item payload';
             error_log('[Analytics][' . $this->type . '] ' . $msg);
+            $this->lastDeliveryOutcome = null;
 
             return false;
         }
@@ -366,6 +368,7 @@ abstract class QueueConsumer extends Consumer
         if (strlen($encodedItem) >= $this->max_item_size_bytes) {
             $msg = sprintf('Item size is larger than %d bytes', $this->max_item_size_bytes);
             error_log('[Analytics][' . $this->type . '] ' . $msg);
+            $this->lastDeliveryOutcome = null;
 
             return false;
         }
@@ -373,6 +376,7 @@ abstract class QueueConsumer extends Consumer
         if (strlen(serialize([$item])) >= $this->max_batch_size_bytes) {
             $msg = sprintf('Item size exceeds max batch size of %d bytes', $this->max_batch_size_bytes);
             error_log('[Analytics][' . $this->type . '] ' . $msg);
+            $this->lastDeliveryOutcome = null;
 
             return false;
         }

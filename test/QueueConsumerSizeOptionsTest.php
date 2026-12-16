@@ -469,6 +469,44 @@ class QueueConsumerSizeOptionsTest extends TestCase
         self::assertStringContainsString('Max queue size must be a positive integer', $log);
     }
 
+    public function testLocalEncodingAndSizeRejectionsClearPreviousDeliveryOutcome(): void
+    {
+        $consumer = $this->createConsumer([
+            'max_queue_size' => 1,
+            'max_item_size_bytes' => 100,
+        ]);
+
+        // Seed a previous QueueFull outcome.
+        self::assertTrue($consumer->track(['userId' => 'u', 'event' => 'first']));
+        [$rejectedFull] = $this->captureErrorLog(
+            static fn (): bool => $consumer->track(['userId' => 'u', 'event' => 'second'])
+        );
+        self::assertFalse($rejectedFull);
+        self::assertSame(DeliveryOutcomeKind::QueueFull, $consumer->getLastDeliveryOutcome()?->kind);
+        self::assertTrue($consumer->flush());
+
+        // Local JSON encoding failure must clear the previous outcome rather than leaving a stale one.
+        [$rejectedEncode, $encodeLog] = $this->captureErrorLog(
+            static fn (): bool => $consumer->track(['userId' => 'u', 'event' => 'bad', 'properties' => ['x' => NAN]])
+        );
+        self::assertFalse($rejectedEncode);
+        self::assertStringContainsString('Failed to encode item payload', $encodeLog);
+        self::assertNull($consumer->getLastDeliveryOutcome());
+
+        // Re-seed QueueFull, flush, then trigger local item-size rejection.
+        self::assertTrue($consumer->track(['userId' => 'u', 'event' => 'third']));
+        $this->captureErrorLog(static fn (): bool => $consumer->track(['userId' => 'u', 'event' => 'fourth']));
+        self::assertSame(DeliveryOutcomeKind::QueueFull, $consumer->getLastDeliveryOutcome()?->kind);
+        self::assertTrue($consumer->flush());
+
+        [$rejectedSize, $sizeLog] = $this->captureErrorLog(
+            static fn (): bool => $consumer->track(['userId' => 'u', 'event' => str_repeat('a', 120)])
+        );
+        self::assertFalse($rejectedSize);
+        self::assertStringContainsString('Item size is larger than 100 bytes', $sizeLog);
+        self::assertNull($consumer->getLastDeliveryOutcome());
+    }
+
     /**
      * @param array<string,mixed> $options
      */
