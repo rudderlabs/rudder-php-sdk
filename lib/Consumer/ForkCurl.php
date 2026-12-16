@@ -54,6 +54,7 @@ class ForkCurl extends QueueConsumer
             if ($exit !== 0) {
                 $output = implode(PHP_EOL, $output);
                 $this->handleError($exit, $output);
+                $this->lastDeliveryOutcome = null;
                 return false;
             }
 
@@ -70,6 +71,7 @@ class ForkCurl extends QueueConsumer
         if (strlen($payload) >= 500 * 1024) {
             $msg = 'Payload size is larger than 512KB';
             error_log('[Analytics][' . $this->type . '] ' . $msg);
+            $this->lastDeliveryOutcome = null;
 
             return false;
         }
