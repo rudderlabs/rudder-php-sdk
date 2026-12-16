@@ -4,11 +4,14 @@ declare(strict_types=1);
 
 namespace Rudder\Test;
 
+use donatj\MockWebServer\MockWebServer;
+use donatj\MockWebServer\Response;
 use PHPUnit\Framework\TestCase;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
 use ReflectionProperty;
 use Rudder\Client;
+use Rudder\Consumer\ForkCurl;
 use Rudder\Consumer\QueueConsumer;
 use Rudder\DeliveryOutcomeKind;
 use SplFileInfo;
@@ -467,6 +470,234 @@ class QueueConsumerSizeOptionsTest extends TestCase
 
         self::assertSame(10000, $this->readProtectedInt($consumer, 'max_queue_size'));
         self::assertStringContainsString('Max queue size must be a positive integer', $log);
+    }
+
+    public function testLocalEncodingAndSizeRejectionsClearPreviousDeliveryOutcome(): void
+    {
+        $consumer = $this->createConsumer([
+            'max_queue_size' => 1,
+            'max_item_size_bytes' => 100,
+        ]);
+
+        // Seed a previous QueueFull outcome.
+        self::assertTrue($consumer->track(['userId' => 'u', 'event' => 'first']));
+        [$rejectedFull] = $this->captureErrorLog(
+            static fn (): bool => $consumer->track(['userId' => 'u', 'event' => 'second'])
+        );
+        self::assertFalse($rejectedFull);
+        self::assertSame(DeliveryOutcomeKind::QueueFull, $consumer->getLastDeliveryOutcome()?->kind);
+        self::assertTrue($consumer->flush());
+
+        // Local JSON encoding failure must clear the previous outcome rather than leaving a stale one.
+        [$rejectedEncode, $encodeLog] = $this->captureErrorLog(
+            static fn (): bool => $consumer->track(['userId' => 'u', 'event' => 'bad', 'properties' => ['x' => NAN]])
+        );
+        self::assertFalse($rejectedEncode);
+        self::assertStringContainsString('Failed to encode item payload', $encodeLog);
+        self::assertNull($consumer->getLastDeliveryOutcome());
+
+        // Re-seed QueueFull, flush, then trigger local item-size rejection.
+        self::assertTrue($consumer->track(['userId' => 'u', 'event' => 'third']));
+        $this->captureErrorLog(static fn (): bool => $consumer->track(['userId' => 'u', 'event' => 'fourth']));
+        self::assertSame(DeliveryOutcomeKind::QueueFull, $consumer->getLastDeliveryOutcome()?->kind);
+        self::assertTrue($consumer->flush());
+
+        [$rejectedSize, $sizeLog] = $this->captureErrorLog(
+            static fn (): bool => $consumer->track(['userId' => 'u', 'event' => str_repeat('a', 120)])
+        );
+        self::assertFalse($rejectedSize);
+        self::assertStringContainsString('Item size is larger than 100 bytes', $sizeLog);
+        self::assertNull($consumer->getLastDeliveryOutcome());
+    }
+
+    public function testLocalBatchSizeRejectionsClearPreviousDeliveryOutcome(): void
+    {
+        // Enqueue rejection when single serialized item >= max_batch_size_bytes (QueueConsumer::enqueue).
+        $singleBatchConsumer = $this->createConsumer([
+            'max_queue_size' => 1,
+            'max_item_size_bytes' => 700000,
+        ]);
+        self::assertTrue($singleBatchConsumer->track(['userId' => 'u', 'event' => 'a']));
+        $this->captureErrorLog(static fn (): bool => $singleBatchConsumer->track(['userId' => 'u', 'event' => 'b']));
+        self::assertSame(DeliveryOutcomeKind::QueueFull, $singleBatchConsumer->getLastDeliveryOutcome()?->kind);
+        self::assertTrue($singleBatchConsumer->flush());
+
+        [$rejectedSingle, $singleLog] = $this->captureErrorLog(
+            static fn (): bool => $singleBatchConsumer->track([
+                'userId' => 'u',
+                'event' => 'oversized',
+                'properties' => ['payload' => str_repeat('a', 600000)],
+            ])
+        );
+        self::assertFalse($rejectedSingle);
+        self::assertStringContainsString('Item size exceeds max batch size of 512000 bytes', $singleLog);
+        self::assertNull($singleBatchConsumer->getLastDeliveryOutcome());
+
+        // Flush rejection when serialized batch >= max_batch_size_bytes (QueueConsumer::flush).
+        $flushBatchConsumer = $this->createConsumer([
+            'flush_at' => 2,
+            'max_queue_size' => 1,
+        ]);
+        self::assertTrue($flushBatchConsumer->track(['userId' => 'u', 'event' => str_repeat('y', 80)]));
+        $this->captureErrorLog(
+            static fn (): bool => $flushBatchConsumer->track(['userId' => 'u', 'event' => 'overflow'])
+        );
+        self::assertSame(DeliveryOutcomeKind::QueueFull, $flushBatchConsumer->getLastDeliveryOutcome()?->kind);
+
+        $maxBatchProperty = new ReflectionProperty(QueueConsumer::class, 'max_batch_size_bytes');
+        $maxBatchProperty->setValue($flushBatchConsumer, 100);
+
+        [$flushed, $flushLog] = $this->captureErrorLog(
+            static fn (): bool => $flushBatchConsumer->flush()
+        );
+        self::assertFalse($flushed);
+        self::assertStringContainsString('Batch size is larger than 512KB', $flushLog);
+        self::assertNull($flushBatchConsumer->getLastDeliveryOutcome());
+    }
+
+    public function testForkCurlFailurePathsClearPreviousDeliveryOutcomeBeforeErrorHandler(): void
+    {
+        $libraryContext = ['library' => ['name' => 'analytics-php', 'version' => '3.0.0']];
+
+        // 1. ForkCurl gzip exec failure clears lastDeliveryOutcome before invoking error_handler.
+        $tmpBin = sys_get_temp_dir() . '/php-sdk-fail-gzip-' . bin2hex(random_bytes(6));
+        mkdir($tmpBin);
+        file_put_contents($tmpBin . '/gzip', "#!/bin/sh\necho gzip-failed >&2\nexit 1\n");
+        chmod($tmpBin . '/gzip', 0755);
+        $originalPath = getenv('PATH');
+        $seenInGzipHandler = 'unset';
+        try {
+            $gzipConsumer = null;
+            $gzipConsumer = new ForkCurl('secret', [
+                'data_plane_url' => 'http://127.0.0.1:9',
+                'ssl' => false,
+                'compress_request' => true,
+                'max_queue_size' => 1,
+                'flush_at' => 10,
+                'error_handler' => static function () use (&$gzipConsumer, &$seenInGzipHandler): void {
+                    $seenInGzipHandler = $gzipConsumer->getLastDeliveryOutcome();
+                },
+            ]);
+            self::assertTrue($gzipConsumer->track(['userId' => 'u', 'event' => 'a', 'context' => $libraryContext]));
+            $this->captureErrorLog(
+                static fn (): bool => $gzipConsumer->track([
+                    'userId' => 'u',
+                    'event' => 'b',
+                    'context' => $libraryContext,
+                ])
+            );
+            self::assertSame(DeliveryOutcomeKind::QueueFull, $gzipConsumer->getLastDeliveryOutcome()?->kind);
+
+            putenv('PATH=' . $tmpBin . PATH_SEPARATOR . ($originalPath === false ? '' : $originalPath));
+            self::assertFalse($gzipConsumer->flush());
+            self::assertNull($seenInGzipHandler);
+            self::assertNull($gzipConsumer->getLastDeliveryOutcome());
+        } finally {
+            putenv($originalPath === false ? 'PATH' : 'PATH=' . $originalPath);
+            @unlink($tmpBin . '/gzip');
+            @rmdir($tmpBin);
+        }
+
+        // 2. ForkCurl 500KB payload-size rejection clears lastDeliveryOutcome.
+        // Single quotes expand 4x under escapeshellarg(), crossing ForkCurl's 500KB limit
+        // while staying below QueueConsumer's 512KB serialized batch cap.
+        $oversizedConsumer = new ForkCurl('secret', [
+            'data_plane_url' => 'http://127.0.0.1:9',
+            'ssl' => false,
+            'compress_request' => false,
+            'max_queue_size' => 1,
+            'max_item_size_bytes' => 200000,
+            'flush_at' => 10,
+        ]);
+        $largeItem = [
+            'userId' => 'u',
+            'event' => 'oversized',
+            'properties' => ['blob' => str_repeat("'", 140000)],
+            'context' => $libraryContext,
+        ];
+        self::assertTrue($oversizedConsumer->track($largeItem));
+        $this->captureErrorLog(
+            static fn (): bool => $oversizedConsumer->track(['userId' => 'u', 'event' => 'overflow'])
+        );
+        self::assertSame(DeliveryOutcomeKind::QueueFull, $oversizedConsumer->getLastDeliveryOutcome()?->kind);
+
+        [$oversizedFlushed, $oversizedLog] = $this->captureErrorLog(
+            static fn (): bool => $oversizedConsumer->flush()
+        );
+        self::assertFalse($oversizedFlushed);
+        self::assertStringContainsString('Payload size is larger than 512KB', $oversizedLog);
+        self::assertNull($oversizedConsumer->getLastDeliveryOutcome());
+
+        // 3. ForkCurl curl failure clears lastDeliveryOutcome before invoking error_handler.
+        $socket = stream_socket_server('tcp://127.0.0.1:0');
+        self::assertNotFalse($socket);
+        $closedAddress = (string)stream_socket_get_name($socket, false);
+        fclose($socket);
+        $seenInCurlHandler = 'unset';
+        $curlFailConsumer = null;
+        $curlFailConsumer = new ForkCurl('secret', [
+            'data_plane_url' => 'http://' . $closedAddress,
+            'ssl' => false,
+            'compress_request' => false,
+            'debug' => true,
+            'max_retries' => 0,
+            'max_queue_size' => 1,
+            'flush_at' => 10,
+            'error_handler' => static function () use (&$curlFailConsumer, &$seenInCurlHandler): void {
+                $seenInCurlHandler = $curlFailConsumer->getLastDeliveryOutcome();
+            },
+        ]);
+        self::assertTrue($curlFailConsumer->track(['userId' => 'u', 'event' => 'a', 'context' => $libraryContext]));
+        $this->captureErrorLog(
+            static fn (): bool => $curlFailConsumer->track([
+                'userId' => 'u',
+                'event' => 'b',
+                'context' => $libraryContext,
+            ])
+        );
+        self::assertSame(DeliveryOutcomeKind::QueueFull, $curlFailConsumer->getLastDeliveryOutcome()?->kind);
+        self::assertFalse($curlFailConsumer->flush());
+        self::assertNull($seenInCurlHandler);
+        self::assertNull($curlFailConsumer->getLastDeliveryOutcome());
+
+        // 4. ForkCurl debug-mode non-2xx HTTP status clears lastDeliveryOutcome before invoking error_handler.
+        $server = new MockWebServer();
+        $server->start();
+        try {
+            $server->setResponseOfPath('/v1/batch', new Response('', [], 302));
+            $seenInStatusHandler = 'unset';
+            $statusFailConsumer = null;
+            $statusFailConsumer = new ForkCurl('secret', [
+                'data_plane_url' => $server->getServerRoot(),
+                'ssl' => false,
+                'compress_request' => false,
+                'debug' => true,
+                'max_retries' => 0,
+                'max_queue_size' => 1,
+                'flush_at' => 10,
+                'error_handler' => static function () use (&$statusFailConsumer, &$seenInStatusHandler): void {
+                    $seenInStatusHandler = $statusFailConsumer->getLastDeliveryOutcome();
+                },
+            ]);
+            self::assertTrue($statusFailConsumer->track([
+                'userId' => 'u',
+                'event' => 'a',
+                'context' => $libraryContext,
+            ]));
+            $this->captureErrorLog(
+                static fn (): bool => $statusFailConsumer->track([
+                    'userId' => 'u',
+                    'event' => 'b',
+                    'context' => $libraryContext,
+                ])
+            );
+            self::assertSame(DeliveryOutcomeKind::QueueFull, $statusFailConsumer->getLastDeliveryOutcome()?->kind);
+            self::assertFalse($statusFailConsumer->flush());
+            self::assertNull($seenInStatusHandler);
+            self::assertNull($statusFailConsumer->getLastDeliveryOutcome());
+        } finally {
+            $server->stop();
+        }
     }
 
     /**

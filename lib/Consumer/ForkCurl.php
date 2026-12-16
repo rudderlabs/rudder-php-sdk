@@ -53,6 +53,7 @@ class ForkCurl extends QueueConsumer
 
             if ($exit !== 0) {
                 $output = implode(PHP_EOL, $output);
+                $this->lastDeliveryOutcome = null;
                 $this->handleError($exit, $output);
                 return false;
             }
@@ -70,6 +71,7 @@ class ForkCurl extends QueueConsumer
         if (strlen($payload) >= 500 * 1024) {
             $msg = 'Payload size is larger than 512KB';
             error_log('[Analytics][' . $this->type . '] ' . $msg);
+            $this->lastDeliveryOutcome = null;
 
             return false;
         }
@@ -111,6 +113,7 @@ class ForkCurl extends QueueConsumer
         }
 
         if ($exit !== 0) {
+            $this->lastDeliveryOutcome = null;
             $this->handleError($exit, implode(PHP_EOL, $output));
 
             return false;
@@ -122,6 +125,7 @@ class ForkCurl extends QueueConsumer
 
         $statusCode = (int)trim((string)end($output));
         if (!$this->isSuccessStatusCode($statusCode)) {
+            $this->lastDeliveryOutcome = null;
             $this->handleError($statusCode, "Unexpected HTTP status code $statusCode");
 
             return false;
