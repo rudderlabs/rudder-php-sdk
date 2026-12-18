@@ -13,11 +13,17 @@ permissions:
 
 jobs:
   build:
-    name: 'Unit Tests, Coverage & Sonar'
+    name: 'Unit Tests (PHP ${{ matrix.php }})'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # PRs run the latest PHP only. Pushes and manual runs run every supported version.
+        # Lint, reports and SonarCloud run on the latest version. PHP 7.4 to 8.0 need a PHPUnit older than ^10.5.
+        php: ${{ github.event_name == 'pull_request' && fromJSON('["8.5"]') || fromJSON('["8.2", "8.3", "8.4", "8.5"]') }}
 
     steps:
       - name: Harden the runner (Audit all outbound calls)
@@ -32,6 +38,7 @@ jobs:
           persist-credentials: false
 
       - name: Check release workflow contract
+        if: matrix.php == '8.5'
         run: |
           python3 -m venv "$RUNNER_TEMP/release-workflow-tests"
           "$RUNNER_TEMP/release-workflow-tests/bin/pip" install 'PyYAML==6.0.3'
@@ -40,7 +47,7 @@ jobs:
       - name: Setup PHP with tools
         uses: shivammathur/setup-php@bf6b4fbd49ca58e4608c9c89fba0b8d90bd2a39f # 2.35.5
         with:
-          php-version: '8.2'
+          php-version: ${{ matrix.php }}
           tools: composer, pecl, phpcs
           coverage: pcov
 
@@ -60,6 +67,7 @@ jobs:
         run: composer install --prefer-dist
 
       - name: Execute linting
+        if: matrix.php == '8.5'
         run: |
           make lint-ci
 
@@ -77,10 +85,12 @@ jobs:
           make tests
 
       - name: Validate composer.json
+        if: matrix.php == '8.5'
         run: |
           composer validate
 
       - name: Upload reports
+        if: matrix.php == '8.5'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: Reports
@@ -88,6 +98,7 @@ jobs:
             build/logs    
 
       - name: SonarQube Scan
+        if: matrix.php == '8.5'
         uses: SonarSource/sonarqube-scan-action@299e4b793aaa83bf2aba7c9c14bedbb485688ec4 # v7.1.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
