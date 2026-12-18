@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+## [2.2.5](https://github.com/rudderlabs/rudder-php-sdk/compare/v2.2.4...v2.2.5) (2026-12-18)
+
+
+### Miscellaneous
+
+* run unit tests on php 8.2, 8.3 and 8.4 ([#174](https://github.com/rudderlabs/rudder-php-sdk/issues/174)) ([34cf343](https://github.com/rudderlabs/rudder-php-sdk/commit/34cf34328d6faaa0e84a05bbbb533b75f1181505))
+
 ## [2.2.4](https://github.com/rudderlabs/rudder-php-sdk/compare/v2.2.3...v2.2.4) (2026-12-04)
 
 
