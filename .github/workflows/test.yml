@@ -45,7 +45,7 @@ jobs:
           "$RUNNER_TEMP/release-workflow-tests/bin/python" -m unittest discover -s tests -p 'test_*.py' -q
 
       - name: Setup PHP with tools
-        uses: shivammathur/setup-php@7c071dfe9dc99bdf297fa79cb49ea005b9fcadbc # 2.37.1
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
           php-version: ${{ matrix.php }}
           tools: composer, pecl, phpcs
