@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+## [2.2.5](https://github.com/rudderlabs/rudder-php-sdk/compare/v2.2.4...v2.2.5) (2026-12-28)
+
+
+### Miscellaneous
+
+* **ci:** bump setup-php to 2.40.0 ([#177](https://github.com/rudderlabs/rudder-php-sdk/issues/177)) ([e25418c](https://github.com/rudderlabs/rudder-php-sdk/commit/e25418ca6dde9fbc4d8ed014b2954858c81c11a5))
+* **ci:** update workflow action ([#176](https://github.com/rudderlabs/rudder-php-sdk/issues/176)) ([0bed293](https://github.com/rudderlabs/rudder-php-sdk/commit/0bed293833b47a27bbf849cf79310112b4b918ab))
+* run unit tests on php 8.2, 8.3 and 8.4 ([#174](https://github.com/rudderlabs/rudder-php-sdk/issues/174)) ([34cf343](https://github.com/rudderlabs/rudder-php-sdk/commit/34cf34328d6faaa0e84a05bbbb533b75f1181505))
+
 ## [2.2.4](https://github.com/rudderlabs/rudder-php-sdk/compare/v2.2.3...v2.2.4) (2026-12-04)
 
 
